@@ -572,22 +572,143 @@ export function stripUnsupportedFields(body) {
   return { body: next, changed };
 }
 
+function scanJsonStringEnd(str, start) {
+  let i = start + 1;
+  const len = str.length;
+  while (i < len) {
+    const ch = str.charCodeAt(i);
+    if (ch === 92) {
+      i += 2; // skip escaped char
+      continue;
+    }
+    if (ch === 34) return i + 1;
+    i++;
+  }
+  return -1;
+}
+
+function scanJsonValueEnd(str, start) {
+  const len = str.length;
+  const first = str.charCodeAt(start);
+  if (first === 34) return scanJsonStringEnd(str, start);
+  if (first === 123 || first === 91) {
+    let depth = 1;
+    let i = start + 1;
+    while (i < len && depth > 0) {
+      const ch = str.charCodeAt(i);
+      if (ch === 34) {
+        i = scanJsonStringEnd(str, i);
+        if (i < 0) return -1;
+        continue;
+      }
+      if (ch === 123 || ch === 91) depth++;
+      else if (ch === 125 || ch === 93) depth--;
+      i++;
+    }
+    return depth === 0 ? i : -1;
+  }
+  let i = start;
+  while (i < len) {
+    const ch = str.charCodeAt(i);
+    if (ch === 44 || ch === 125 || ch === 32 || ch === 9 || ch === 10 || ch === 13) break;
+    i++;
+  }
+  return i > start ? i : -1;
+}
+
+function skipWs(str, pos) {
+  const len = str.length;
+  while (pos < len) {
+    const ch = str.charCodeAt(pos);
+    if (ch !== 32 && ch !== 9 && ch !== 10 && ch !== 13) break;
+    pos++;
+  }
+  return pos;
+}
+
+/**
+ * Patch only top-level scalar/object fields on a raw JSON object string without
+ * re-serializing untouched large fields such as multi-MB base64 `messages`.
+ */
+export function patchTopLevelJson(rawJson, updates = {}, removals = new Set()) {
+  if (typeof rawJson !== "string") return null;
+  let pos = skipWs(rawJson, 0);
+  if (rawJson.charCodeAt(pos) !== 123) return null; // '{'
+  pos = skipWs(rawJson, pos + 1);
+
+  const entries = [];
+  if (rawJson.charCodeAt(pos) !== 125) {
+    while (pos < rawJson.length) {
+      if (rawJson.charCodeAt(pos) !== 34) return null;
+      const keyStart = pos;
+      const keyEnd = scanJsonStringEnd(rawJson, keyStart);
+      if (keyEnd < 0) return null;
+      let key;
+      try {
+        key = JSON.parse(rawJson.slice(keyStart, keyEnd));
+      } catch {
+        return null;
+      }
+      pos = skipWs(rawJson, keyEnd);
+      if (rawJson.charCodeAt(pos) !== 58) return null; // ':'
+      pos = skipWs(rawJson, pos + 1);
+      const valEnd = scanJsonValueEnd(rawJson, pos);
+      if (valEnd < 0) return null;
+      entries.push({ key, entryStart: keyStart, valEnd });
+      pos = skipWs(rawJson, valEnd);
+      const sep = rawJson.charCodeAt(pos);
+      if (sep === 44) {
+        pos = skipWs(rawJson, pos + 1);
+        continue;
+      }
+      if (sep === 125) break;
+      return null;
+    }
+  }
+
+  const slices = [];
+  const written = new Set();
+  for (const e of entries) {
+    if (removals.has(e.key)) continue;
+    if (Object.hasOwn(updates, e.key)) {
+      if (updates[e.key] !== undefined) {
+        slices.push(`${JSON.stringify(e.key)}:${JSON.stringify(updates[e.key])}`);
+      }
+      written.add(e.key);
+      continue;
+    }
+    slices.push(rawJson.slice(e.entryStart, e.valEnd));
+  }
+
+  for (const [k, v] of Object.entries(updates)) {
+    if (!written.has(k) && v !== undefined) {
+      slices.push(`${JSON.stringify(k)}:${JSON.stringify(v)}`);
+    }
+  }
+
+  return `{${slices.join(",")}}`;
+}
+
 export function normalizeChatRequest(body, modelInfo, visionFallbackModel) {
   let current = body;
   let changed = false;
+  let messagesChanged = false;
+  let toolsChanged = false;
 
   const passes = [
-    (b) => stripUnsupportedFields(b),
-    (b) => normalizeOpenAIAssistantThink(b),
-    (b) => normalizeOpenAIDeveloperRole(b),
-    (b) => normalizeOpenAIMaxTokens(b, modelInfo?.limit?.output),
-    (b) => normalizeOpenAIReasoning(b, modelInfo),
-    (b) => normalizeOpenAIToolChoice(b),
+    { fn: (b) => stripUnsupportedFields(b), kind: "top" },
+    { fn: (b) => normalizeOpenAIAssistantThink(b), kind: "messages" },
+    { fn: (b) => normalizeOpenAIDeveloperRole(b), kind: "messages" },
+    { fn: (b) => normalizeOpenAIMaxTokens(b, modelInfo?.limit?.output), kind: "top" },
+    { fn: (b) => normalizeOpenAIReasoning(b, modelInfo), kind: "top" },
+    { fn: (b) => normalizeOpenAIToolChoice(b), kind: "tools" },
   ];
 
   for (const pass of passes) {
-    const res = pass(current);
+    const res = pass.fn(current);
     if (res.changed) {
+      if (pass.kind === "messages") messagesChanged = true;
+      if (pass.kind === "tools" && res.body.tools !== current.tools) toolsChanged = true;
       current = res.body;
       changed = true;
     }
@@ -595,6 +716,8 @@ export function normalizeChatRequest(body, modelInfo, visionFallbackModel) {
 
   const vision = applyVisionRouting(current, modelInfo, visionFallbackModel);
   if (vision.changed) {
+    if (vision.body.messages !== current.messages) messagesChanged = true;
+    if (vision.body.tools !== current.tools) toolsChanged = true;
     current = vision.body;
     changed = true;
   }
@@ -603,7 +726,29 @@ export function normalizeChatRequest(body, modelInfo, visionFallbackModel) {
     body: current,
     upstreamModel: vision.upstreamModel,
     changed,
+    canPatchTopLevel: !messagesChanged && !toolsChanged,
   };
+}
+
+export function serializeNormalizedRequest(rawJson, origBody, normalized) {
+  if (!normalized.changed) return rawJson;
+  if (normalized.canPatchTopLevel) {
+    const updates = {};
+    const removals = new Set();
+    for (const k of Object.keys(origBody)) {
+      if (k === "messages" || k === "tools") continue;
+      if (!(k in normalized.body)) removals.add(k);
+    }
+    for (const [k, v] of Object.entries(normalized.body)) {
+      if (k === "messages" || k === "tools") continue;
+      if (!Object.hasOwn(origBody, k) || origBody[k] !== v) {
+        updates[k] = v;
+      }
+    }
+    const patched = patchTopLevelJson(rawJson, updates, removals);
+    if (patched !== null) return patched;
+  }
+  return JSON.stringify(normalized.body);
 }
 
 // --- Context overflow & limit error normalization ----------------------------

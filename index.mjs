@@ -34,6 +34,7 @@ import {
   parseModelConfig,
   rewriteContextOverflowBody,
   rewriteContextOverflowSseLine,
+  serializeNormalizedRequest,
   taskOf,
   upstreamSessionId,
 } from "./normalize.mjs";
@@ -45,6 +46,8 @@ const APP_ID = "1008";
 const ACCESS_MS = 30 * 60 * 1000;
 const REFRESH_LEAD_MS = 5 * 60 * 1000;
 const LOGIN_WAIT_MS = 10 * 60 * 1000;
+const UPSTREAM_IDLE_TIMEOUT_MS = 120_000;
+const QUEUE_RETRY_DELAY_MS = 800;
 const PORTS = [10101, 34567, 34568, 34569, 34570];
 
 const AUTH_HEADERS = {
@@ -428,9 +431,78 @@ async function signedIn(fetchImpl, jwt, now = Date.now()) {
   };
 }
 
-// --- Response wrappers -------------------------------------------------------
+// --- Response wrappers & idle timeout ----------------------------------------
 
-function wrapStreamingResponse(res, onEnd) {
+function createIdleBudget(idleMs, externalSignal) {
+  const controller = new AbortController();
+  let timer = null;
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    clearTimer();
+    controller.abort(externalSignal?.reason);
+  };
+
+  const clearTimer = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  const touch = () => {
+    clearTimer();
+    if (controller.signal.aborted || !(idleMs > 0)) return;
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`DevEco 上游空闲超时（${Math.round(idleMs / 1000)} 秒未返回数据）`));
+    }, idleMs);
+  };
+
+  const done = () => {
+    clearTimer();
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  };
+
+  touch();
+  return {
+    signal: controller.signal,
+    touch,
+    done,
+    isTimedOut: () => timedOut,
+  };
+}
+
+function sleepAbortable(ms, signal) {
+  if (!(ms > 0)) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error("Aborted"));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error("Aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function wrapStreamingResponse(res, onEnd, onTouch) {
   let finished = false;
   const finish = () => {
     if (finished) return;
@@ -463,6 +535,7 @@ function wrapStreamingResponse(res, onEnd) {
           controller.close();
           return;
         }
+        onTouch?.();
         pending += decoder.decode(value, { stream: true });
         const lines = pending.split("\n");
         pending = lines.pop() ?? "";
@@ -575,7 +648,7 @@ function parseSseRefusalFrame(frame) {
   return null;
 }
 
-async function unwrapHttp200StreamRefusal(res) {
+async function unwrapHttp200StreamRefusal(res, onTouch) {
   if (!res.ok || !res.body) return { refused: false, response: res };
   if (!/text\/event-stream/i.test(res.headers.get("content-type") ?? "")) {
     return { refused: false, response: res };
@@ -610,6 +683,7 @@ async function unwrapHttp200StreamRefusal(res) {
         stopProbe();
         return passThrough();
       }
+      onTouch?.();
       scanned += decoder.decode(step.value, { stream: true });
       for (;;) {
         const end = SSE_FRAME_END.exec(scanned);
@@ -679,6 +753,8 @@ export function createPlugin({
   timezone = localTimezone,
   now = () => Date.now(),
   loginWaitMs = LOGIN_WAIT_MS,
+  idleTimeoutMs = UPSTREAM_IDLE_TIMEOUT_MS,
+  retryDelayMs = QUEUE_RETRY_DELAY_MS,
   projectSeed = process.cwd(),
   readLocalJwt = readLocalDevEcoJwt,
   client = null,
@@ -865,7 +941,7 @@ export function createPlugin({
         const normalized = normalizeChatRequest(parsedBody, modelInfo, visionFallback);
         upstreamModel = normalized.upstreamModel || requestedModel;
         if (normalized.changed) {
-          body = JSON.stringify(normalized.body);
+          body = serializeNormalizedRequest(body, parsedBody, normalized);
         }
         if (!isStream) {
           url.pathname = url.pathname
@@ -919,70 +995,111 @@ export function createPlugin({
     headers.set("User-Agent", `deveco/${CLIENT_VERSION}`);
     headers.set("X-DevEco-Improvement-Enabled", String(improvementEnabled));
 
-    let res = await fetchImpl(url, { ...init, headers, body });
-
-    // Single transparent 401 refresh + retry
-    if (res.status === 401 && auth?.refresh) {
-      try {
-        const refreshedAccess = await accessOf(auth, true);
-        if (refreshedAccess) {
-          access = refreshedAccess;
-          headers.set("authorization", `Bearer ${access}`);
-          res = await fetchImpl(url, { ...init, headers, body });
-        }
-      } catch (err) {
-        if (err?.signIn === "expired") {
-          return new Response(
-            JSON.stringify({ error: { message: err.message, type: "auth_error" } }),
-            {
-              status: 401,
-              headers: {
-                "content-type": "application/json",
-                "X-Magpie-Sign-In": "expired",
-              },
-            },
-          );
-        }
-      }
-    }
-
     const acctCatalog = catalogs.get(accountKey(auth));
     const modelInfo =
       acctCatalog?.allModels?.[upstreamModel] ??
       acctCatalog?.models?.[upstreamModel] ??
       DEFAULT_MODELS[upstreamModel];
 
-    let finalRes = res;
-    if (upstreamModel) {
-      const jsonCheck = await unwrapHttp200JsonRefusal(finalRes);
-      finalRes = jsonCheck.response;
-      if (jsonCheck.refused) {
-        finalRes = await normalizeErrorResponse(finalRes, upstreamModel, modelInfo);
-        void exitQueue(access, upstreamModel, sessionId, chatId, taskId);
+    const budget = createIdleBudget(idleTimeoutMs, init?.signal);
+
+    const runAttempt = async () => {
+      let res = await fetchImpl(url, { ...init, headers, body, signal: budget.signal });
+      budget.touch();
+
+      // Single transparent 401 refresh + retry
+      if (res.status === 401 && auth?.refresh) {
+        try {
+          const refreshedAccess = await accessOf(auth, true);
+          if (refreshedAccess) {
+            access = refreshedAccess;
+            headers.set("authorization", `Bearer ${access}`);
+            budget.touch();
+            res = await fetchImpl(url, { ...init, headers, body, signal: budget.signal });
+            budget.touch();
+          }
+        } catch (err) {
+          if (err?.signIn === "expired") {
+            return {
+              refused: true,
+              response: new Response(
+                JSON.stringify({ error: { message: err.message, type: "auth_error" } }),
+                {
+                  status: 401,
+                  headers: {
+                    "content-type": "application/json",
+                    "X-Magpie-Sign-In": "expired",
+                  },
+                },
+              ),
+            };
+          }
+        }
+      }
+
+      if (upstreamModel) {
+        const jsonCheck = await unwrapHttp200JsonRefusal(res);
+        res = jsonCheck.response;
+        if (jsonCheck.refused) return { refused: true, response: res };
+
+        const streamCheck = await unwrapHttp200StreamRefusal(res, budget.touch);
+        res = streamCheck.response;
+        if (streamCheck.refused) return { refused: true, response: res };
+      }
+
+      return { refused: false, response: res };
+    };
+
+    try {
+      let attempt = await runAttempt();
+      if (
+        (attempt.response.status === 429 || attempt.response.status === 503) &&
+        !init?.signal?.aborted
+      ) {
+        if (upstreamModel) void exitQueue(access, upstreamModel, sessionId, chatId, taskId);
+        await sleepAbortable(retryDelayMs, init?.signal);
+        budget.touch();
+        attempt = await runAttempt();
+      }
+
+      let finalRes = await normalizeErrorResponse(attempt.response, upstreamModel, modelInfo);
+
+      if (!upstreamModel) {
+        budget.done();
         return finalRes;
       }
 
-      const streamCheck = await unwrapHttp200StreamRefusal(finalRes);
-      finalRes = streamCheck.response;
-      if (streamCheck.refused) {
-        finalRes = await normalizeErrorResponse(finalRes, upstreamModel, modelInfo);
-        void exitQueue(access, upstreamModel, sessionId, chatId, taskId);
-        return finalRes;
+      if (!attempt.refused && isStream && finalRes.body && finalRes.ok) {
+        return wrapStreamingResponse(
+          finalRes,
+          () => {
+            budget.done();
+            void exitQueue(access, upstreamModel, sessionId, chatId, taskId);
+          },
+          budget.touch,
+        );
       }
+
+      budget.done();
+      void exitQueue(access, upstreamModel, sessionId, chatId, taskId);
+      return finalRes;
+    } catch (err) {
+      budget.done();
+      if (upstreamModel) void exitQueue(access, upstreamModel, sessionId, chatId, taskId);
+      if (budget.isTimedOut()) {
+        return new Response(
+          JSON.stringify({ error: { message: err?.message ?? "DevEco 上游空闲超时", type: "timeout_error" } }),
+          {
+            status: 504,
+            headers: {
+              "content-type": "application/json",
+              "X-Magpie-Sign-In": "kept",
+            },
+          },
+        );
+      }
+      throw err;
     }
-
-    finalRes = await normalizeErrorResponse(finalRes, upstreamModel, modelInfo);
-
-    if (!upstreamModel) return finalRes;
-
-    if (isStream && finalRes.body && finalRes.ok) {
-      return wrapStreamingResponse(finalRes, () =>
-        exitQueue(access, upstreamModel, sessionId, chatId, taskId),
-      );
-    }
-
-    void exitQueue(access, upstreamModel, sessionId, chatId, taskId);
-    return finalRes;
   };
 
   const usageOf = async (access) => {

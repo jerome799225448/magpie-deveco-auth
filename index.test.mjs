@@ -11,8 +11,10 @@ import {
   europeanTimezone,
   normalizeChatRequest,
   parseModelConfig,
+  patchTopLevelJson,
   rewriteContextOverflowBody,
   rewriteContextOverflowSseLine,
+  serializeNormalizedRequest,
   taskOf,
 } from "./normalize.mjs";
 
@@ -436,6 +438,17 @@ describe("models & normalization", () => {
     assert.equal(t1, t2);
     assert.notEqual(t1, t3);
     assert.match(t1, /^msg_[0-9a-f]{26}$/);
+
+    // patchTopLevelJson & serializeNormalizedRequest preserve untouched messages bytes verbatim
+    const bigRaw = '{"store":true,"model":"GLM-5.3","messages":[{"role":"user","content":"quoted \\"store\\":false [1,2]"}],"stream":true}';
+    const bigParsed = JSON.parse(bigRaw);
+    const bigNorm = normalizeChatRequest(bigParsed, modelInfo, DEFAULT_VISION_FALLBACK_MODEL);
+    assert.equal(bigNorm.canPatchTopLevel, true);
+    const patchedStr = serializeNormalizedRequest(bigRaw, bigParsed, bigNorm);
+    const reparsed = JSON.parse(patchedStr);
+    assert.equal(reparsed.store, undefined);
+    assert.deepEqual(reparsed.chat_template_kwargs, { enable_thinking: true });
+    assert.deepEqual(reparsed.messages, bigParsed.messages);
   });
 
   test("vision routing redirects current-turn image on text-only model and strips old images", () => {
@@ -537,7 +550,7 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
     assert.equal(firstChat.headers.get("x-deveco-client"), "deveco-code@0.3.1-stable");
 
     // Tool-call continuation for the same user message reuses X-DevEco-Task
-    await loaded.fetch(`${MAAS}/chat/completions`, {
+    const toolRes = await loaded.fetch(`${MAAS}/chat/completions`, {
       method: "POST",
       headers: { "x-deveco-session": "ses_1" },
       body: JSON.stringify({
@@ -550,6 +563,7 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
         ],
       }),
     });
+    await toolRes.text();
     const toolTurnChat = studio.calls.filter((c) => c.url.pathname.endsWith("/chat/completions")).at(-1);
     assert.equal(toolTurnChat.headers.get("x-deveco-task"), firstChat.headers.get("x-deveco-task"));
 
@@ -597,6 +611,7 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
     });
     assert.equal(res.status, 200);
     assert.equal(chatCalls, 2);
+    await res.text();
   });
 
   test("blocks European timezone with 451 and X-Magpie-Sign-In: kept", async () => {
@@ -641,7 +656,7 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
           { status: 200, headers: { "content-type": "text/event-stream" } },
         ),
     });
-    const pSse = makePlugin(sseRefusalStudio, { now: () => 0 });
+    const pSse = makePlugin(sseRefusalStudio, { now: () => 0, retryDelayMs: 5 });
     const lSse = await pSse.auth.loader(async () => auth);
     const rSse = await lSse.fetch(`${MAAS}/chat/completions`, {
       method: "POST",
@@ -651,6 +666,51 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
     const errBody = await rSse.json();
     assert.equal(errBody.error.code, 429);
     assert.ok(sseRefusalStudio.calls.some((c) => c.url.pathname.endsWith("/exitSessionQueue")));
+  });
+
+  test("retries once after short backoff on 429/503 and returns 504 on idle timeout", async () => {
+    let attempts = 0;
+    const retryStudio = fakeStudio({
+      "POST /sse/codeGenie/maas/v2/chat/completions": () => {
+        attempts++;
+        if (attempts === 1) {
+          return jsonRes(429, { error: { message: "rate limited" } });
+        }
+        return jsonRes(200, { choices: [{ delta: { content: "recovered" } }] });
+      },
+    });
+    const pRetry = makePlugin(retryStudio, { now: () => 0, retryDelayMs: 5 });
+    const lRetry = await pRetry.auth.loader(async () => auth);
+    const rRetry = await lRetry.fetch(`${MAAS}/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "GLM-5.3", stream: true, messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(rRetry.status, 200);
+    assert.equal(attempts, 2);
+    await rRetry.text();
+
+    const hangStudio = {
+      calls: [],
+      fetchImpl: (input, init = {}) => {
+        const url = new URL(String(input));
+        hangStudio.calls.push({ url, init });
+        if (url.pathname.endsWith("/exitSessionQueue")) {
+          return Promise.resolve(jsonRes(200, { ok: true }));
+        }
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")));
+        });
+      },
+    };
+    const pHang = makePlugin(hangStudio, { now: () => 0, idleTimeoutMs: 25 });
+    const lHang = await pHang.auth.loader(async () => auth);
+    const rHang = await lHang.fetch(`${MAAS}/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "GLM-5.3", stream: true, messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(rHang.status, 504);
+    assert.equal(rHang.headers.get("X-Magpie-Sign-In"), "kept");
+    assert.ok(hangStudio.calls.some((c) => c.url.pathname.endsWith("/exitSessionQueue")));
   });
 });
 

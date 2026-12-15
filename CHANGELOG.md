@@ -8,6 +8,16 @@
 
 ---
 
+## [0.1.5] - 2026-12-15
+
+### 性能与稳定性优化
+- **流式空闲超时守卫（120 秒）**：新增 `createIdleBudget`，为每次上游请求与 SSE 读取流提供 120 秒无数据超时保护（每次收到分片即重置计时），避免华为网关静默挂死时在 `maxConcurrency: 1` 下永久卡死账号并发槽位；超时时返回 HTTP `504`（保留账号登录状态 `X-Magpie-Sign-In: kept`）并释放 `exitSessionQueue`。
+- **大请求体零重序列化补丁**：新增 `patchTopLevelJson` 与 `serializeNormalizedRequest`。当仅增删或更新顶层字段（如 `thinking`、`chat_template_kwargs`、`max_tokens`、剔除 `store` 等）且 `messages`/`tools` 未发生改写时，直接切片拼接原始 `messages` 片段，不再对多图大上下文执行全量 `JSON.stringify`。
+- **并发排队冲突自动退避重试**：遇到 HTTP `429` / `503`（含 HTTP `200` 伪装队列拒绝）且尚未输出内容时，等待 `800ms` 自动静默重试一次，提升单账号连续工具调用稳定性。
+- **版本归档目录**：新增 `版本归档/` 目录，留存 `v0.1.0` 至今每个版本的插件本体源码与版本详情文档。
+
+---
+
 ## [0.1.4] - 2026-12-15
 
 ### 拟真与兼容性优化
