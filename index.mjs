@@ -232,10 +232,18 @@ async function checkJwt(fetchImpl, jwt, refresh) {
     throw expiredError(CHINA_ACCOUNT_ONLY);
   }
 
+  const parseRealNameFlag = (val) => {
+    if (val === undefined || val === null) return null;
+    if (val === true || val === 1) return true;
+    const s = String(val).trim().toLowerCase();
+    if (s === "true" || s === "1" || s === "yes") return true;
+    return false;
+  };
+
   return {
     access: info.accessToken,
     refreshToken: info.refreshToken ?? "",
-    realName: info.realName === true || String(info.realName) === "true",
+    realName: parseRealNameFlag(info.realName),
     nationalCode: nationalCode || "CN",
   };
 }
@@ -255,11 +263,40 @@ function extractJwtInput(raw) {
   return trimmed;
 }
 
-async function signedIn(fetchImpl, jwt, now = Date.now()) {
-  const { access, realName } = await checkJwt(fetchImpl, jwt, false);
-  if (!realName) {
-    throw new Error(REAL_NAME_REQUIRED);
+async function probeModelAccess(fetchImpl, access) {
+  try {
+    const res = await fetchImpl(
+      `${ENDPOINTS.studio}/codeGenie/modelConfig?localVersion=0&pluginVersion=CLI.${CLIENT_VERSION}`,
+      {
+        headers: {
+          Authorization: `Bearer ${access}`,
+          "Content-Type": "application/json",
+        },
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    if (!res.ok) return false;
+    const body = await res.json().catch(() => null);
+    return body?.code === 200;
+  } catch {
+    return false;
   }
+}
+
+async function signedIn(fetchImpl, jwt, now = Date.now()) {
+  let check = await checkJwt(fetchImpl, jwt, false);
+  // 华为未传 refresh=true 时可能返回创建 JWT 时的旧缓存实名状态，与 DevEco Code 一致重试一次
+  if (check.realName === false) {
+    check = await checkJwt(fetchImpl, jwt, true);
+  }
+  // 部分账号 realName 字段可能滞后或缺失；用 modelConfig 实际探活兜底，避免误拦已实名账号
+  if (check.realName === false) {
+    const ok = await probeModelAccess(fetchImpl, check.access);
+    if (!ok) {
+      throw new Error(REAL_NAME_REQUIRED);
+    }
+  }
+  const { access } = check;
   const claims = decodeJwt(jwt);
   const userId =
     typeof claims.userId === "string" || typeof claims.userId === "number"
@@ -416,8 +453,7 @@ export function createPlugin({
       if (claims.exp && now() >= claims.exp * 1000) {
         throw expiredError("华为账号 JWT 已过期，请重新登录");
       }
-      const { access, realName } = await checkJwt(fetchImpl, jwt, true);
-      if (!realName) throw expiredError(REAL_NAME_REQUIRED);
+      const { access } = await checkJwt(fetchImpl, jwt, true);
       const next = { access, expires: now() + ACCESS_MS };
       renewed.set(jwt, next);
       return next;
@@ -544,25 +580,19 @@ export function createPlugin({
     // Extract session/project metadata before discarding client headers
     const rawExplicitSession =
       incomingHeaders.get("x-deveco-session") ||
+      incomingHeaders.get("x-magpie-session") ||
       incomingHeaders.get("x-session-affinity") ||
       incomingHeaders.get("x-session-id");
 
     let body = init?.body;
-    let rawBodyText = null;
-    if (typeof body === "string") {
-      rawBodyText = body;
-    } else if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
-      rawBodyText = new TextDecoder().decode(body);
-    }
-
     let parsedBody = null;
     let upstreamModel = "";
     let isStream = true;
     const isChatCompletions = /\/chat\/completions\/?$/.test(url.pathname);
 
-    if (rawBodyText !== null && isChatCompletions) {
+    if (typeof body === "string" && isChatCompletions) {
       try {
-        parsedBody = JSON.parse(rawBodyText);
+        parsedBody = JSON.parse(body);
         isStream = parsedBody.stream === true;
         const requestedModel = typeof parsedBody.model === "string" ? parsedBody.model : "";
         const acctCatalog = catalogs.get(accountKey(auth));
@@ -579,8 +609,6 @@ export function createPlugin({
         upstreamModel = normalized.upstreamModel || requestedModel;
         if (normalized.changed) {
           body = JSON.stringify(normalized.body);
-        } else if (rawBodyText !== body) {
-          body = rawBodyText;
         }
         if (!isStream) {
           url.pathname = url.pathname

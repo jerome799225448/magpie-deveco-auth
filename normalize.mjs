@@ -111,13 +111,15 @@ export function decodeJwt(token) {
 const UUID_PATTERN =
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
-/** Normalize an affinity/session id to DevEco's 32-char limit. */
+/** Normalize an affinity/session id within DevEco's 30-char safe limit. */
 export function normalizeAffinityId(value) {
   const trimmed = String(value ?? "").trim();
   if (!trimmed) return "";
-  if (UUID_PATTERN.test(trimmed)) return trimmed.replace(/-/g, "").toLowerCase();
-  if (trimmed.length <= 32) return trimmed;
-  return createHash("sha256").update(trimmed).digest("hex").slice(0, 32);
+  if (UUID_PATTERN.test(trimmed)) {
+    return trimmed.replace(/-/g, "").toLowerCase().slice(0, 30);
+  }
+  if (trimmed.length <= 30) return trimmed;
+  return createHash("sha256").update(trimmed).digest("hex").slice(0, 30);
 }
 
 export function upstreamSessionId(value) {

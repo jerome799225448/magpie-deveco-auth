@@ -213,11 +213,50 @@ describe("sign-in & refresh", () => {
           status: true,
           userInfo: { accessToken: "at", nationalCode: "CN", realName: false },
         }),
+      "GET /codeGenie/modelConfig": () => jsonRes(403, { code: 403, message: "not verified" }),
     });
     const p2 = makePlugin(unverified);
     const r2 = await p2.auth.methods[1].authorize({ jwtToken: JSON.stringify({ jwt: JWT }) });
     assert.equal(r2.type, "failed");
     assert.match(r2.error, /实名认证/);
+
+    // Stale realName: false on initial check succeeds when refresh=true or modelConfig probe passes
+    const staleVerified = fakeStudio({
+      "GET /authrouter/auth/api/jwToken/check": ({ headers }) =>
+        jsonRes(200, {
+          status: true,
+          userInfo: {
+            accessToken: headers.get("refresh") === "true" ? "at-fresh" : "at-stale",
+            nationalCode: "CN",
+            realName: headers.get("refresh") === "true",
+          },
+        }),
+    });
+    const r3 = await makePlugin(staleVerified).auth.methods[1].authorize({ jwtToken: JWT });
+    assert.equal(r3.type, "success");
+    assert.equal(r3.access, "at-fresh");
+
+    const omittedRealName = fakeStudio({
+      "GET /authrouter/auth/api/jwToken/check": () =>
+        jsonRes(200, {
+          status: true,
+          userInfo: { accessToken: "at-ok", nationalCode: "CN" },
+        }),
+    });
+    const r4 = await makePlugin(omittedRealName).auth.methods[1].authorize({ jwtToken: JWT });
+    assert.equal(r4.type, "success");
+    assert.equal(r4.access, "at-ok");
+
+    const modelProbeOk = fakeStudio({
+      "GET /authrouter/auth/api/jwToken/check": () =>
+        jsonRes(200, {
+          status: true,
+          userInfo: { accessToken: "at-probe", nationalCode: "CN", realName: false },
+        }),
+    });
+    const r5 = await makePlugin(modelProbeOk).auth.methods[1].authorize({ jwtToken: JWT });
+    assert.equal(r5.type, "success");
+    assert.equal(r5.access, "at-probe");
   });
 
   test("refresh renews access token and keeps JWT; rejects expired JWT", async () => {
@@ -380,9 +419,7 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
     await loaded.fetch(`${MAAS}/chat/completions`, {
       method: "POST",
       headers: { "x-deveco-session": "ses_1", accept: "text/event-stream" },
-      body: new TextEncoder().encode(
-        JSON.stringify({ model: "GLM-5.3", messages: [{ role: "user", content: "next" }] }),
-      ),
+      body: JSON.stringify({ model: "GLM-5.3", messages: [{ role: "user", content: "next" }] }),
     });
     const secondChat = studio.calls.find((c) => c.url.pathname.endsWith("/no-stream/chat/completions"));
     assert.ok(secondChat);
