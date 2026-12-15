@@ -1,5 +1,9 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { createCipheriv, randomBytes } from "node:crypto";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DevEcoAuthPlugin, _internal } from "./index.mjs";
 import {
   DEFAULT_VISION_FALLBACK_MODEL,
@@ -11,7 +15,7 @@ import {
   rewriteContextOverflowSseLine,
 } from "./normalize.mjs";
 
-const { createPlugin, ENDPOINTS, listenLoopback } = _internal;
+const { createPlugin, ENDPOINTS, listenLoopback, readLocalDevEcoJwt } = _internal;
 const STUDIO = ENDPOINTS.studio;
 const MAAS = `${STUDIO}/sse/codeGenie/maas/v2`;
 
@@ -273,6 +277,69 @@ describe("sign-in & refresh", () => {
       (err) => err.signIn === "expired",
     );
   });
+
+  test("imports local DevEco CLI encrypted credentials and plaintext opencode-deveco fallback", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "deveco-local-"));
+    try {
+      const gcmEncrypt = (key, plaintext) => {
+        const iv = randomBytes(12);
+        const cipher = createCipheriv("aes-256-gcm", key, iv);
+        const ct = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+        return {
+          iv: iv.toString("base64"),
+          authTag: cipher.getAuthTag().toString("base64"),
+          data: ct.toString("base64"),
+        };
+      };
+
+      // Case 1: Encrypted DevEco CLI store (~/.config/deveco)
+      const devecoDir = join(dir, ".config", "deveco");
+      await mkdir(join(devecoDir, "keys"), { recursive: true });
+      const kek = randomBytes(32);
+      const dek = randomBytes(32);
+      await writeFile(join(devecoDir, "keys", "k1.bin"), kek);
+      const dekEnc = gcmEncrypt(kek, Buffer.from(dek.toString("base64")));
+      await writeFile(
+        join(devecoDir, "token.dek"),
+        JSON.stringify({ kekId: "k1", encryptedDek: dekEnc.data, iv: dekEnc.iv, authTag: dekEnc.authTag }),
+      );
+      const tokEnc = gcmEncrypt(dek, Buffer.from(JWT, "utf8"));
+      await writeFile(
+        join(devecoDir, "token.enc"),
+        JSON.stringify({ ciphertext: tokEnc.data, iv: tokEnc.iv, authTag: tokEnc.authTag }),
+      );
+
+      const found1 = await readLocalDevEcoJwt({ env: {}, home: dir });
+      assert.equal(found1.jwt, JWT);
+
+      const p1 = makePlugin(fakeStudio(), { readLocalJwt: () => readLocalDevEcoJwt({ env: {}, home: dir }) });
+      const flow1 = await p1.auth.methods[2].authorize();
+      const res1 = await flow1.callback();
+      assert.equal(res1.type, "success");
+      assert.equal(res1.refresh, JWT);
+
+      // Case 2: Fallback plaintext opencode-deveco/token.json
+      const dir2 = await mkdtemp(join(tmpdir(), "deveco-plain-"));
+      try {
+        const ocDir = join(dir2, ".config", "opencode", "opencode-deveco");
+        await mkdir(ocDir, { recursive: true });
+        await writeFile(join(ocDir, "token.json"), JSON.stringify({ jwtToken: JWT }));
+        const found2 = await readLocalDevEcoJwt({ env: {}, home: dir2 });
+        assert.equal(found2.jwt, JWT);
+      } finally {
+        await rm(dir2, { recursive: true, force: true });
+      }
+
+      // Case 3: Missing credentials reports clear message
+      const pMissing = makePlugin(fakeStudio(), { readLocalJwt: async () => null });
+      const flowMissing = await pMissing.auth.methods[2].authorize();
+      const resMissing = await flowMissing.callback();
+      assert.equal(resMissing.type, "failed");
+      assert.match(resMissing.error, /未在本机找到/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("models & normalization", () => {
@@ -317,6 +384,20 @@ describe("models & normalization", () => {
     assert.equal(out.body.tool_choice, "required");
     assert.equal(out.body.tools.length, 1);
     assert.equal(out.body.tools[0].function.name, "read_file");
+
+    const dsInfo = parseModelConfig(MODEL_CONFIG).models["DeepSeek-V4.1-Flash-1017"];
+    const dsClean = normalizeChatRequest(
+      {
+        model: "DeepSeek-V4.1-Flash-1017",
+        thinking: { type: "enabled" },
+        reasoning_effort: "high",
+        messages: [{ role: "user", content: "hi" }],
+      },
+      dsInfo,
+      DEFAULT_VISION_FALLBACK_MODEL,
+    );
+    assert.equal(dsClean.changed, false);
+    assert.equal(dsClean.body.chat_template_kwargs, undefined);
   });
 
   test("vision routing redirects current-turn image on text-only model and strips old images", () => {
@@ -458,6 +539,48 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
     assert.equal(res.status, 451);
     assert.equal(res.headers.get("X-Magpie-Sign-In"), "kept");
     assert.equal(studio.calls.length, 0);
+  });
+
+  test("unwraps HTTP 200 JSON and SSE first-frame refusals and releases queue", async () => {
+    const jsonRefusalStudio = fakeStudio({
+      "POST /sse/codeGenie/maas/v2/no-stream/chat/completions": () =>
+        jsonRes(200, { error: { code: "403", type: "UserSessionLimitExceeded", message: "too many" } }),
+    });
+    const pJson = makePlugin(jsonRefusalStudio, { now: () => 0 });
+    const lJson = await pJson.auth.loader(async () => auth);
+    const rJson = await lJson.fetch(`${MAAS}/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "GLM-5.3", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(rJson.status, 403);
+    assert.ok(jsonRefusalStudio.calls.some((c) => c.url.pathname.endsWith("/exitSessionQueue")));
+
+    const sseRefusalStudio = fakeStudio({
+      "POST /sse/codeGenie/maas/v2/chat/completions": () =>
+        new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(
+                new TextEncoder().encode(
+                  'data: {"error":{"code":429,"message":"queue busy"}}\n\n',
+                ),
+              );
+              c.close();
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        ),
+    });
+    const pSse = makePlugin(sseRefusalStudio, { now: () => 0 });
+    const lSse = await pSse.auth.loader(async () => auth);
+    const rSse = await lSse.fetch(`${MAAS}/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "GLM-5.3", stream: true, messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(rSse.status, 429);
+    const errBody = await rSse.json();
+    assert.equal(errBody.error.code, 429);
+    assert.ok(sseRefusalStudio.calls.some((c) => c.url.pathname.endsWith("/exitSessionQueue")));
   });
 });
 

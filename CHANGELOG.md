@@ -1,0 +1,46 @@
+# 更新日志
+
+本仓库采用语义化版本号约定：
+- **小更新 / 修复**：推进修订号（`0.x.x`，例如 `0.1.2` → `0.1.3`）
+- **大更新 / 架构级改动**：推进次版本号（`0.x.0`，例如 `0.1.x` → `0.2.0`）
+
+> 每次向 GitHub 推送修复或功能更新前，都会同步推进版本号并更新本文件。
+
+---
+
+## [0.1.3] - 2026-12-15
+
+### 新增与优化
+- **一键读取本机 DevEco Code 登录态**：新增第 3 种登录方式「读取本机 DevEco Code 登录态」，支持自动解密本机 `@deveco/deveco-code` CLI 凭据（`~/.config/deveco/token.dek` + `keys/*.bin` + `token.enc`），并兼容读取 `opencode-deveco/token.json` 与 `ts-login/JWT.json`，免去重复扫码登录。
+- **识别 HTTP `200` 伪装报错**：针对华为网关在 HTTP `200` JSON 响应或 SSE 首帧返回 `{"error":{"code":4xx/5xx}}`（如 `UserSessionLimitExceeded` 403、排队限流 429/503、`OverLimitRequestBody` 400）的情况，新增 `unwrapHttp200JsonRefusal` 与 `unwrapHttp200StreamRefusal`（仅流式探测首帧，正常回答立即零缓冲放行），自动还原真实 HTTP 状态码并立即调用 `exitSessionQueue` 释放服务端槽位，确保 magpie 正常触发重试或账号切换。
+- **减少非 GLM 模型的冗余序列化**：`chat_template_kwargs.enable_thinking` 改为仅对 `GLM` 系列模型注入，避免 `DeepSeek` 等本身独立返回 `reasoning_content` 的模型在未做任何字段修改时仍触发全量 `JSON.stringify`。
+
+---
+
+## [0.1.2] - 2026-12-15
+
+### 修复
+- **修复已实名账号误报未实名认证（Issue #1）**：
+  - 当 `jwToken/check` 初次返回 `realName` 为 `false` 时，自动带 `refresh: true` 重查一次（避免华为返回旧缓存状态）。
+  - 若接口省略 `realName` 字段或仍滞后返回 `false`，改为调用 `/codeGenie/modelConfig` 实际探活，能拉取模型即正常放行；续期阶段不再因旧缓存字段误杀有效凭据。
+- **兼容 DevEco 0.3.x 请求头长度限制**：将 `normalizeAffinityId` 收紧至 ≤30 字符，并补充读取 `x-magpie-session` 会话头。
+- **精简请求体解析**：移除对 `ArrayBuffer` / `Uint8Array` 二进制载荷的文本解码逻辑，仅处理 `string` 类型 JSON 请求体。
+
+---
+
+## [0.1.1] - 2026-12-15
+
+### 修复
+- **修复 DeepSeek Harness (DSH) 等客户端报 HTTP 406 错误（Issue #2）**：
+  - 改为白名单构造发往华为的请求头，不再透传客户端 `Accept: application/json`、`x-stainless-*`、`User-Agent` 等指纹头。
+  - 流式请求显式发送 `Accept: text/event-stream, */*`，非流式请求发送 `Accept: application/json, */*`。
+
+---
+
+## [0.1.0] - 2026-12-13
+
+### 新增
+- 初始版本发布：支持华为账号浏览器 OAuth 回调登录与手动导入 JWT Token。
+- 支持 `auth.refresh` 自动无感续期与 `401` 单次刷新重试。
+- 支持从 `/codeGenie/modelConfig` 动态同步账号模型列表、多模态能力与推理档位。
+- 支持 `developer` 角色降级、对象形式 `tool_choice` 转换、`max_completion_tokens` 转换与输出钳制、`GLM-5.3` 遇图自动路由至视觉模型、`OverLimitRequestBody` 上下文溢出重写、`exitSessionQueue` 释放队列、积分与配额查询。

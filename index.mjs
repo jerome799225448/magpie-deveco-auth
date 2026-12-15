@@ -11,7 +11,11 @@
  * - 用量面板显示积分余额（credit/query）或小时/周/月额度窗口（queryUsageQuota）
  */
 
+import { createDecipheriv } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import {
   DEFAULT_MODELS,
   DEFAULT_VISION_FALLBACK_MODEL,
@@ -248,6 +252,88 @@ async function checkJwt(fetchImpl, jwt, refresh) {
   };
 }
 
+function aesGcmDecrypt(key, ciphertextB64, ivB64, authTagB64) {
+  const iv = Buffer.from(String(ivB64 ?? ""), "base64");
+  const authTag = Buffer.from(String(authTagB64 ?? ""), "base64");
+  const ciphertext = Buffer.from(String(ciphertextB64 ?? ""), "base64");
+  const decipher = createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAuthTag(authTag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
+
+async function readJsonSafe(filePath) {
+  try {
+    return JSON.parse(await readFile(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+async function readLocalDevEcoJwt({ env = process.env, home = homedir() } = {}) {
+  const literalCfg = join(home, ".config");
+  const devecoDirs = [
+    ...(env.XDG_CONFIG_HOME ? [join(env.XDG_CONFIG_HOME, "deveco")] : []),
+    join(literalCfg, "deveco"),
+    ...(env.APPDATA ? [join(env.APPDATA, "deveco")] : []),
+    ...(env.LOCALAPPDATA ? [join(env.LOCALAPPDATA, "deveco")] : []),
+  ];
+
+  // 1. DevEco Code CLI encrypted store (token.dek + keys/<kekId>.bin + token.enc)
+  for (const dir of new Set(devecoDirs)) {
+    const dekInfo = await readJsonSafe(join(dir, "token.dek"));
+    if (!dekInfo?.kekId || !dekInfo?.encryptedDek || !dekInfo?.iv || !dekInfo?.authTag) continue;
+    const kekId = String(dekInfo.kekId);
+    if (!/^[a-zA-Z0-9._-]+$/.test(kekId)) continue;
+
+    let kek;
+    try {
+      kek = await readFile(join(dir, "keys", `${kekId}.bin`));
+    } catch {
+      continue;
+    }
+    if (kek.length !== 32) continue;
+
+    try {
+      let dek = aesGcmDecrypt(kek, dekInfo.encryptedDek, dekInfo.iv, dekInfo.authTag);
+      if (dek.length !== 32) {
+        const decoded = Buffer.from(dek.toString("utf8").trim(), "base64");
+        if (decoded.length === 32) dek = decoded;
+      }
+      if (dek.length !== 32) continue;
+
+      const enc = await readJsonSafe(join(dir, "token.enc"));
+      if (!enc?.ciphertext || !enc?.iv || !enc?.authTag) continue;
+      const jwt = aesGcmDecrypt(dek, enc.ciphertext, enc.iv, enc.authTag).toString("utf8").trim();
+      if (jwt.split(".").length === 3) {
+        return { jwt, source: join(dir, "token.enc") };
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  // 2. Plaintext JWT stores (opencode-deveco / ts-login)
+  const plainCandidates = [
+    ...(env.OPENCODE_CONFIG_DIR
+      ? [join(env.OPENCODE_CONFIG_DIR, "opencode-deveco", "token.json")]
+      : []),
+    ...(env.XDG_CONFIG_HOME
+      ? [join(env.XDG_CONFIG_HOME, "opencode", "opencode-deveco", "token.json")]
+      : []),
+    join(literalCfg, "opencode", "opencode-deveco", "token.json"),
+    join(literalCfg, "ts-login", "JWT.json"),
+  ];
+  for (const filePath of new Set(plainCandidates)) {
+    const data = await readJsonSafe(filePath);
+    const jwt = extractJwtInput(data?.jwtToken ?? data?.jwt ?? data?.refresh ?? "");
+    if (jwt.split(".").length === 3) {
+      return { jwt, source: filePath };
+    }
+  }
+
+  return null;
+}
+
 function extractJwtInput(raw) {
   const trimmed = String(raw ?? "").trim();
   if (!trimmed) return "";
@@ -385,6 +471,153 @@ function wrapStreamingResponse(res, onEnd) {
   });
 }
 
+async function unwrapHttp200JsonRefusal(res) {
+  if (!res.ok) return { refused: false, response: res };
+  if (!/application\/json/i.test(res.headers.get("content-type") ?? "")) {
+    return { refused: false, response: res };
+  }
+  let text;
+  try {
+    text = await res.text();
+  } catch {
+    return { refused: false, response: res };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    parsed = undefined;
+  }
+  const rawCode = Number(parsed?.error?.code);
+  const status =
+    Number.isInteger(rawCode) && rawCode >= 400 && rawCode <= 599
+      ? rawCode
+      : parsed?.error?.type === "OverLimitRequestBody"
+        ? 400
+        : 0;
+  if (status) {
+    return {
+      refused: true,
+      response: new Response(text, {
+        status,
+        statusText: "",
+        headers: { "content-type": "application/json" },
+      }),
+    };
+  }
+  return {
+    refused: false,
+    response: new Response(text, {
+      status: res.status,
+      statusText: res.statusText,
+      headers: res.headers,
+    }),
+  };
+}
+
+const PROBE_MAX_BYTES = 64 * 1024;
+const PROBE_WAIT_MS = 10_000;
+const SSE_FRAME_END = /\r?\n\r?\n|\r\r/;
+
+function parseSseRefusalFrame(frame) {
+  const lines = frame.split(/\r\n|\n|\r/);
+  for (const line of lines) {
+    if (!line.startsWith("data:")) continue;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === "[DONE]" || payload[0] !== "{") continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      continue;
+    }
+    if (Array.isArray(parsed?.choices) || typeof parsed?.id === "string") {
+      return { kind: "answer" };
+    }
+    const rawCode = Number(parsed?.error?.code);
+    const status =
+      Number.isInteger(rawCode) && rawCode >= 400 && rawCode <= 599
+        ? rawCode
+        : parsed?.error?.type === "OverLimitRequestBody"
+          ? 400
+          : 0;
+    if (status) {
+      return {
+        kind: "refusal",
+        response: new Response(JSON.stringify(parsed), {
+          status,
+          statusText: "",
+          headers: { "content-type": "application/json" },
+        }),
+      };
+    }
+  }
+  return null;
+}
+
+async function unwrapHttp200StreamRefusal(res) {
+  if (!res.ok || !res.body) return { refused: false, response: res };
+  if (!/text\/event-stream/i.test(res.headers.get("content-type") ?? "")) {
+    return { refused: false, response: res };
+  }
+  const [copy, rest] = res.body.tee();
+  const passThrough = () => ({
+    refused: false,
+    response: new Response(rest, {
+      status: res.status,
+      statusText: res.statusText,
+      headers: res.headers,
+    }),
+  });
+  const reader = copy.getReader();
+  const decoder = new TextDecoder();
+  let timer;
+  const stopProbe = () => {
+    clearTimeout(timer);
+    reader.cancel().catch(() => {});
+  };
+  let scanned = "";
+  try {
+    for (;;) {
+      const step = await Promise.race([
+        reader.read(),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve({ timeout: true }), PROBE_WAIT_MS);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (step.timeout || step.done) {
+        stopProbe();
+        return passThrough();
+      }
+      scanned += decoder.decode(step.value, { stream: true });
+      for (;;) {
+        const end = SSE_FRAME_END.exec(scanned);
+        if (!end) break;
+        const frame = scanned.slice(0, end.index);
+        scanned = scanned.slice(end.index + end[0].length);
+        const inspected = parseSseRefusalFrame(frame);
+        if (inspected?.kind === "refusal") {
+          stopProbe();
+          rest.cancel().catch(() => {});
+          return { refused: true, response: inspected.response };
+        }
+        if (inspected?.kind === "answer") {
+          stopProbe();
+          return passThrough();
+        }
+      }
+      if (scanned.length > PROBE_MAX_BYTES) {
+        stopProbe();
+        return passThrough();
+      }
+    }
+  } catch {
+    stopProbe();
+    return passThrough();
+  }
+}
+
 async function normalizeErrorResponse(res, upstreamModel, modelInfo) {
   if (res.status !== 400 && res.status !== 413) return res;
   const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
@@ -427,6 +660,7 @@ export function createPlugin({
   now = () => Date.now(),
   loginWaitMs = LOGIN_WAIT_MS,
   projectSeed = process.cwd(),
+  readLocalJwt = readLocalDevEcoJwt,
   client = null,
   options = {},
 } = {}) {
@@ -693,18 +927,37 @@ export function createPlugin({
       acctCatalog?.models?.[upstreamModel] ??
       DEFAULT_MODELS[upstreamModel];
 
-    res = await normalizeErrorResponse(res, upstreamModel, modelInfo);
+    let finalRes = res;
+    if (upstreamModel) {
+      const jsonCheck = await unwrapHttp200JsonRefusal(finalRes);
+      finalRes = jsonCheck.response;
+      if (jsonCheck.refused) {
+        finalRes = await normalizeErrorResponse(finalRes, upstreamModel, modelInfo);
+        void exitQueue(access, upstreamModel, sessionId, chatId, taskId);
+        return finalRes;
+      }
 
-    if (!upstreamModel) return res;
+      const streamCheck = await unwrapHttp200StreamRefusal(finalRes);
+      finalRes = streamCheck.response;
+      if (streamCheck.refused) {
+        finalRes = await normalizeErrorResponse(finalRes, upstreamModel, modelInfo);
+        void exitQueue(access, upstreamModel, sessionId, chatId, taskId);
+        return finalRes;
+      }
+    }
 
-    if (isStream && res.body) {
-      return wrapStreamingResponse(res, () =>
+    finalRes = await normalizeErrorResponse(finalRes, upstreamModel, modelInfo);
+
+    if (!upstreamModel) return finalRes;
+
+    if (isStream && finalRes.body && finalRes.ok) {
+      return wrapStreamingResponse(finalRes, () =>
         exitQueue(access, upstreamModel, sessionId, chatId, taskId),
       );
     }
 
     void exitQueue(access, upstreamModel, sessionId, chatId, taskId);
-    return res;
+    return finalRes;
   };
 
   const usageOf = async (access) => {
@@ -927,6 +1180,32 @@ export function createPlugin({
             }
           },
         },
+        {
+          type: "oauth",
+          label: "读取本机 DevEco Code 登录态",
+          async authorize() {
+            return {
+              url: "",
+              instructions: "正在读取本机已登录的 DevEco Code / opencode-deveco 凭据…",
+              method: "auto",
+              async callback() {
+                try {
+                  const found = await readLocalJwt();
+                  if (!found?.jwt) {
+                    return {
+                      type: "failed",
+                      error:
+                        "未在本机找到 DevEco Code 或 opencode-deveco 的已登录凭据，请使用浏览器登录或手动导入 JWT。",
+                    };
+                  }
+                  return await signedIn(fetchImpl, found.jwt, now());
+                } catch (err) {
+                  return { type: "failed", error: err?.message ?? String(err) };
+                }
+              },
+            };
+          },
+        },
       ],
 
       async refresh(stored) {
@@ -990,4 +1269,5 @@ export const _internal = {
   jwtFor,
   checkJwt,
   signedIn,
+  readLocalDevEcoJwt,
 };

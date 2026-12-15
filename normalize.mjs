@@ -431,7 +431,11 @@ export function normalizeOpenAIReasoning(body, modelInfo) {
   }
 
   // Ask DevEco's GLM template to emit reasoning in `reasoning_content` instead of inline `</think>`.
-  if (modelInfo?.reasoning !== false) {
+  const modelId = typeof next.model === "string" ? next.model : "";
+  const isGlm =
+    /^glm/i.test(modelId) ||
+    (typeof modelInfo?.family === "string" && /glm/i.test(modelInfo.family));
+  if (isGlm && modelInfo?.reasoning !== false) {
     const existingKwargs = next.chat_template_kwargs;
     if (existingKwargs === undefined || (typeof existingKwargs === "object" && existingKwargs !== null)) {
       const kwargs = existingKwargs ?? {};
