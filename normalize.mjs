@@ -123,14 +123,29 @@ export function normalizeAffinityId(value) {
 }
 
 export function upstreamSessionId(value) {
-  if (typeof value === "string" && value.startsWith("ses_") && value.length <= 32) {
+  if (typeof value === "string" && value.startsWith("ses_") && value.length <= 31) {
     return value;
   }
-  return `ses_${createHash("sha256").update(String(value)).digest("hex").slice(0, 24)}`;
+  return `ses_${createHash("sha256").update(String(value)).digest("hex").slice(0, 26)}`;
 }
 
 export function newUpstreamTaskId() {
   return `msg_${randomBytes(13).toString("hex")}`;
+}
+
+/**
+ * Derive a deterministic per-user-message task id (30 chars) so multi-step tool
+ * loops for the same user prompt reuse one X-DevEco-Task, matching native CLI.
+ */
+export function taskOf(sessionId, messages) {
+  if (!Array.isArray(messages)) return newUpstreamTaskId();
+  const users = messages.filter((m) => m && typeof m === "object" && m.role === "user");
+  if (!users.length) return newUpstreamTaskId();
+  const digest = createHash("sha256")
+    .update(`${sessionId}\n${users.length}\n${JSON.stringify(users.at(-1)?.content ?? "")}`)
+    .digest("hex")
+    .slice(0, 26);
+  return `msg_${digest}`;
 }
 
 export function defaultProjectId(seed) {
@@ -533,11 +548,36 @@ export function applyVisionRouting(body, modelInfo, visionFallbackModel) {
   return { body, upstreamModel: requestedModel, changed: false };
 }
 
+const UNSUPPORTED_OPENAI_FIELDS = [
+  "store",
+  "service_tier",
+  "prompt_cache_key",
+  "safety_identifier",
+  "metadata",
+  "user",
+];
+
+export function stripUnsupportedFields(body) {
+  let changed = false;
+  let next = body;
+  for (const field of UNSUPPORTED_OPENAI_FIELDS) {
+    if (field in next) {
+      if (!changed) {
+        next = { ...body };
+        changed = true;
+      }
+      delete next[field];
+    }
+  }
+  return { body: next, changed };
+}
+
 export function normalizeChatRequest(body, modelInfo, visionFallbackModel) {
   let current = body;
   let changed = false;
 
   const passes = [
+    (b) => stripUnsupportedFields(b),
     (b) => normalizeOpenAIAssistantThink(b),
     (b) => normalizeOpenAIDeveloperRole(b),
     (b) => normalizeOpenAIMaxTokens(b, modelInfo?.limit?.output),

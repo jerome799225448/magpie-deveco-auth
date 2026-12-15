@@ -8,6 +8,16 @@
 
 ---
 
+## [0.1.4] - 2026-12-15
+
+### 拟真与兼容性优化
+- **按“每条用户消息”复用 `X-DevEco-Task`**：新增 `taskOf()`，同一轮 Agent 工具调用循环共用同一个 30 字符 `msg_...` 任务 ID，仅当用户发出下一条新消息时更换任务 ID（同时 `Session-Id` 与 `X-DevEco-Task` 均严格保持在 30 字符内），更贴近原生 DevEco Code 行为。
+- **升级客户端版本标识至 `0.3.1-stable`**：同步更新 `x-deveco-client`（`deveco-code@0.3.1-stable`）、`User-Agent`（`deveco/0.3.1-stable`）及 `/codeGenie/modelConfig` 的 `pluginVersion=CLI.0.3.1-stable` 参数。
+- **同步本地 `kv.json` 改善计划开关**：优先尊重插件选项 `options.toolImprovement`，未设置时自动读取本机 `~/.local/state/deveco/kv.json` 中的 `deveco_tool_improvement_enabled` 决定 `X-DevEco-Improvement-Enabled` 头。
+- **清理 OpenAI 平台扩展冗余字段**：移除 `store`、`service_tier`、`prompt_cache_key`、`safety_identifier`、`metadata`、`user` 等非对话必需字段，未包含这些字段时保持零额外序列化。
+
+---
+
 ## [0.1.3] - 2026-12-15
 
 ### 新增与优化

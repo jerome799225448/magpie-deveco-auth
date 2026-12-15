@@ -12,6 +12,7 @@
  */
 
 import { createDecipheriv } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
@@ -28,18 +29,18 @@ import {
   europeanTimezone,
   hex,
   localTimezone,
-  newUpstreamTaskId,
   normalizeAffinityId,
   normalizeChatRequest,
   parseModelConfig,
   rewriteContextOverflowBody,
   rewriteContextOverflowSseLine,
+  taskOf,
   upstreamSessionId,
 } from "./normalize.mjs";
 
 const PROVIDER = "deveco";
 const NPM = "@ai-sdk/openai-compatible";
-const CLIENT_VERSION = "0.2.6";
+const CLIENT_VERSION = "0.3.1-stable";
 const APP_ID = "1008";
 const ACCESS_MS = 30 * 60 * 1000;
 const REFRESH_LEAD_MS = 5 * 60 * 1000;
@@ -332,6 +333,25 @@ async function readLocalDevEcoJwt({ env = process.env, home = homedir() } = {}) 
   }
 
   return null;
+}
+
+function readLocalImprovementEnabled({ env = process.env, home = homedir() } = {}) {
+  const candidates = [
+    ...(env.XDG_STATE_HOME ? [join(env.XDG_STATE_HOME, "deveco", "kv.json")] : []),
+    join(home, ".local", "state", "deveco", "kv.json"),
+    ...(env.LOCALAPPDATA ? [join(env.LOCALAPPDATA, "deveco", "kv.json")] : []),
+  ];
+  for (const filePath of new Set(candidates)) {
+    try {
+      const data = JSON.parse(readFileSync(filePath, "utf8"));
+      if (typeof data?.deveco_tool_improvement_enabled === "boolean") {
+        return data.deveco_tool_improvement_enabled;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return false;
 }
 
 function extractJwtInput(raw) {
@@ -674,7 +694,10 @@ export function createPlugin({
   const catalogs = new Map();
 
   const defaultProject = defaultProjectId(projectSeed);
-  const improvementEnabled = Boolean(options?.toolImprovement);
+  const improvementEnabled =
+    typeof options?.toolImprovement === "boolean"
+      ? options.toolImprovement
+      : readLocalImprovementEnabled();
 
   const accountKey = (auth) => auth?.refresh || auth?.accountId || "default";
 
@@ -869,7 +892,9 @@ export function createPlugin({
     }
 
     const incomingTask = incomingHeaders.get("x-deveco-task");
-    const taskId = (incomingTask && normalizeAffinityId(incomingTask)) || newUpstreamTaskId();
+    const taskId =
+      (incomingTask && normalizeAffinityId(incomingTask)) ||
+      taskOf(sessionId, parsedBody?.messages);
     const agentName = incomingHeaders.get("x-deveco-agent");
     const incomingProject = incomingHeaders.get("x-deveco-project");
     const incomingParent = incomingHeaders.get("x-deveco-parent-session");
@@ -1270,4 +1295,5 @@ export const _internal = {
   checkJwt,
   signedIn,
   readLocalDevEcoJwt,
+  readLocalImprovementEnabled,
 };

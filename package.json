@@ -1,6 +1,6 @@
 {
   "name": "magpie-deveco-auth",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "华为 DevEco Code (CodeGenie) 订阅与内置模型接入 magpie：支持华为账号浏览器登录与 JWT 导入、动态模型同步、GLM/DeepSeek 协议兼容修复、视觉自动路由与积分/额度查询。",
   "type": "module",
   "main": "./index.mjs",
@@ -33,6 +33,9 @@
     "name": "华为 DevEco Code",
     "icon": "data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNDAiIGhlaWdodD0iNDAiIHZpZXdCb3g9IjAgMCA0MCA0MCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KICAgIDxwYXRoIGQ9Ik0zMi4wODQ1IDcuOTQwMjVWNEgyNC4wMjAzVjcuOTg5NkgxNi4wMjlWNEg3LjkxNTUzVjcuOTQwMjVINFYzNkgxNi4wMDQ0VjMyLjAwNDVDMTYuMDA1OCAzMC45NDU3IDE2LjQyNzQgMjkuOTMwOCAxNy4xNzY2IDI5LjE4MjZDMTcuOTI1OCAyOC40MzQ1IDE4Ljk0MTIgMjguMDE0MyAyMCAyOC4wMTQzQzIxLjA1ODggMjguMDE0MyAyMi4wNzQzIDI4LjQzNDUgMjIuODIzNCAyOS4xODI2QzIzLjU3MjYgMjkuOTMwOCAyMy45OTQyIDMwLjk0NTcgMjMuOTk1NiAzMi4wMDQ1VjM2SDM2VjcuOTQwMjVIMzIuMDg0NVoiCiAgICAgICAgICBmaWxsPSJ1cmwoI3BhaW50MF9saW5lYXIpIi8+CiAgICA8ZGVmcz4KICAgICAgICA8bGluZWFyR3JhZGllbnQgaWQ9InBhaW50MF9saW5lYXIiIHgxPSIyLjk0MTkyIiB5MT0iNC44OTk1NSIgeDI9IjM3Ljc3NzIiIHkyPSIzOS43MzQ1IgogICAgICAgICAgICAgICAgICAgICAgICBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+CiAgICAgICAgICAgIDxzdG9wIG9mZnNldD0iMC4xNTkzNyIgc3RvcC1jb2xvcj0iIzNCRUE2MiIvPgogICAgICAgICAgICA8c3RvcCBvZmZzZXQ9IjAuNTQwNCIgc3RvcC1jb2xvcj0iIzNDOTlDQyIvPgogICAgICAgICAgICA8c3RvcCBvZmZzZXQ9IjAuOTM3MzkiIHN0b3AtY29sb3I9IiM2QjU3RkYiLz4KICAgICAgICA8L2xpbmVhckdyYWRpZW50PgogICAgPC9kZWZzPgo8L3N2Zz4=",
     "maxConcurrency": 1,
+    "options": {
+      "toolImprovement": false
+    },
     "summary": {
       "zh": "用华为账号接入 DevEco Code (CodeGenie) 模型，支持浏览器 OAuth / JWT 导入、协议兼容修正与积分/额度显示。",
       "en": "Use DevEco Code (Huawei CodeGenie) models in magpie with HUAWEI ID sign-in, protocol normalization, vision fallback, and quota display."

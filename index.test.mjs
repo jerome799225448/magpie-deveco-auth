@@ -13,9 +13,10 @@ import {
   parseModelConfig,
   rewriteContextOverflowBody,
   rewriteContextOverflowSseLine,
+  taskOf,
 } from "./normalize.mjs";
 
-const { createPlugin, ENDPOINTS, listenLoopback, readLocalDevEcoJwt } = _internal;
+const { createPlugin, ENDPOINTS, listenLoopback, readLocalDevEcoJwt, readLocalImprovementEnabled } = _internal;
 const STUDIO = ENDPOINTS.studio;
 const MAAS = `${STUDIO}/sse/codeGenie/maas/v2`;
 
@@ -398,6 +399,43 @@ describe("models & normalization", () => {
     );
     assert.equal(dsClean.changed, false);
     assert.equal(dsClean.body.chat_template_kwargs, undefined);
+
+    const stripped = normalizeChatRequest(
+      {
+        model: "DeepSeek-V4.1-Flash-1017",
+        thinking: { type: "enabled" },
+        reasoning_effort: "high",
+        store: false,
+        service_tier: "priority",
+        prompt_cache_key: "k1",
+        safety_identifier: "s1",
+        metadata: { trace: "1" },
+        user: "u1",
+        messages: [{ role: "user", content: "hi" }],
+      },
+      dsInfo,
+      DEFAULT_VISION_FALLBACK_MODEL,
+    );
+    assert.equal(stripped.changed, true);
+    for (const k of ["store", "service_tier", "prompt_cache_key", "safety_identifier", "metadata", "user"]) {
+      assert.equal(stripped.body[k], undefined);
+    }
+
+    // taskOf reuses same task id across tool-call turns, changes on next user message
+    const t1 = taskOf("ses_abc", [{ role: "user", content: "fix bug" }]);
+    const t2 = taskOf("ses_abc", [
+      { role: "user", content: "fix bug" },
+      { role: "assistant", content: "" },
+      { role: "tool", content: "file content" },
+    ]);
+    const t3 = taskOf("ses_abc", [
+      { role: "user", content: "fix bug" },
+      { role: "assistant", content: "done" },
+      { role: "user", content: "next question" },
+    ]);
+    assert.equal(t1, t2);
+    assert.notEqual(t1, t3);
+    assert.match(t1, /^msg_[0-9a-f]{26}$/);
   });
 
   test("vision routing redirects current-turn image on text-only model and strips old images", () => {
@@ -495,7 +533,25 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
     const firstChat = studio.calls.find((c) => c.url.pathname.endsWith("/chat/completions"));
     assert.equal(firstChat.headers.get("accept"), "text/event-stream, */*");
     assert.equal(firstChat.headers.get("x-stainless-os"), null);
-    assert.equal(firstChat.headers.get("user-agent"), "deveco/0.2.6");
+    assert.equal(firstChat.headers.get("user-agent"), "deveco/0.3.1-stable");
+    assert.equal(firstChat.headers.get("x-deveco-client"), "deveco-code@0.3.1-stable");
+
+    // Tool-call continuation for the same user message reuses X-DevEco-Task
+    await loaded.fetch(`${MAAS}/chat/completions`, {
+      method: "POST",
+      headers: { "x-deveco-session": "ses_1" },
+      body: JSON.stringify({
+        model: "GLM-5.3",
+        stream: true,
+        messages: [
+          { role: "user", content: "hi" },
+          { role: "assistant", content: "" },
+          { role: "tool", content: "ok" },
+        ],
+      }),
+    });
+    const toolTurnChat = studio.calls.filter((c) => c.url.pathname.endsWith("/chat/completions")).at(-1);
+    assert.equal(toolTurnChat.headers.get("x-deveco-task"), firstChat.headers.get("x-deveco-task"));
 
     await loaded.fetch(`${MAAS}/chat/completions`, {
       method: "POST",
@@ -506,6 +562,20 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
     assert.ok(secondChat);
     assert.equal(secondChat.headers.get("accept"), "application/json, */*");
     assert.equal(secondChat.headers.get("Chat-Id"), firstChat.headers.get("Chat-Id"));
+    assert.notEqual(secondChat.headers.get("x-deveco-task"), firstChat.headers.get("x-deveco-task"));
+  });
+
+  test("reads local kv.json deveco_tool_improvement_enabled setting", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "deveco-kv-"));
+    try {
+      assert.equal(readLocalImprovementEnabled({ env: {}, home: dir }), false);
+      const stateDir = join(dir, ".local", "state", "deveco");
+      await mkdir(stateDir, { recursive: true });
+      await writeFile(join(stateDir, "kv.json"), JSON.stringify({ deveco_tool_improvement_enabled: true }));
+      assert.equal(readLocalImprovementEnabled({ env: {}, home: dir }), true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test("retries once with refreshed access token on upstream 401", async () => {
