@@ -354,7 +354,12 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
 
     const res1 = await loaded.fetch(`${MAAS}/chat/completions`, {
       method: "POST",
-      headers: { "x-deveco-session": "ses_1" },
+      headers: {
+        "x-deveco-session": "ses_1",
+        accept: "application/json",
+        "x-stainless-os": "macOS",
+        "user-agent": "DeepSeek-Harness/1.0",
+      },
       body: JSON.stringify({ model: "GLM-5.3", stream: true, messages: [{ role: "user", content: "hi" }] }),
     });
     assert.equal(res1.headers.get("content-length"), null);
@@ -368,13 +373,20 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
     assert.equal(exit.url.searchParams.get("modelId"), "GLM-5.3");
 
     const firstChat = studio.calls.find((c) => c.url.pathname.endsWith("/chat/completions"));
+    assert.equal(firstChat.headers.get("accept"), "text/event-stream, */*");
+    assert.equal(firstChat.headers.get("x-stainless-os"), null);
+    assert.equal(firstChat.headers.get("user-agent"), "deveco/0.2.6");
+
     await loaded.fetch(`${MAAS}/chat/completions`, {
       method: "POST",
-      headers: { "x-deveco-session": "ses_1" },
-      body: JSON.stringify({ model: "GLM-5.3", messages: [{ role: "user", content: "next" }] }),
+      headers: { "x-deveco-session": "ses_1", accept: "text/event-stream" },
+      body: new TextEncoder().encode(
+        JSON.stringify({ model: "GLM-5.3", messages: [{ role: "user", content: "next" }] }),
+      ),
     });
     const secondChat = studio.calls.find((c) => c.url.pathname.endsWith("/no-stream/chat/completions"));
     assert.ok(secondChat);
+    assert.equal(secondChat.headers.get("accept"), "application/json, */*");
     assert.equal(secondChat.headers.get("Chat-Id"), firstChat.headers.get("Chat-Id"));
   });
 

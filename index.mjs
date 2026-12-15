@@ -539,24 +539,30 @@ export function createPlugin({
     const url = new URL(
       typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
     );
-    const headers = new Headers(init?.headers ?? {});
-    headers.delete("authorization");
+    const incomingHeaders = new Headers(init?.headers ?? {});
 
-    // Extract session identity before deleting internal headers
+    // Extract session/project metadata before discarding client headers
     const rawExplicitSession =
-      headers.get("x-deveco-session") ||
-      headers.get("x-session-affinity") ||
-      headers.get("x-session-id");
+      incomingHeaders.get("x-deveco-session") ||
+      incomingHeaders.get("x-session-affinity") ||
+      incomingHeaders.get("x-session-id");
 
     let body = init?.body;
+    let rawBodyText = null;
+    if (typeof body === "string") {
+      rawBodyText = body;
+    } else if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+      rawBodyText = new TextDecoder().decode(body);
+    }
+
     let parsedBody = null;
     let upstreamModel = "";
     let isStream = true;
     const isChatCompletions = /\/chat\/completions\/?$/.test(url.pathname);
 
-    if (typeof body === "string" && isChatCompletions) {
+    if (rawBodyText !== null && isChatCompletions) {
       try {
-        parsedBody = JSON.parse(body);
+        parsedBody = JSON.parse(rawBodyText);
         isStream = parsedBody.stream === true;
         const requestedModel = typeof parsedBody.model === "string" ? parsedBody.model : "";
         const acctCatalog = catalogs.get(accountKey(auth));
@@ -573,7 +579,8 @@ export function createPlugin({
         upstreamModel = normalized.upstreamModel || requestedModel;
         if (normalized.changed) {
           body = JSON.stringify(normalized.body);
-          headers.delete("content-length");
+        } else if (rawBodyText !== body) {
+          body = rawBodyText;
         }
         if (!isStream) {
           url.pathname = url.pathname
@@ -599,11 +606,18 @@ export function createPlugin({
       chatIds.set(convKey, chatId);
     }
 
-    const incomingTask = headers.get("x-deveco-task");
+    const incomingTask = incomingHeaders.get("x-deveco-task");
     const taskId = (incomingTask && normalizeAffinityId(incomingTask)) || newUpstreamTaskId();
-    const agentName = headers.get("x-deveco-agent");
+    const agentName = incomingHeaders.get("x-deveco-agent");
+    const incomingProject = incomingHeaders.get("x-deveco-project");
+    const incomingParent = incomingHeaders.get("x-deveco-parent-session");
 
+    // Build clean allowlisted DevEco headers: avoids forwarding client Accept
+    // (e.g. `Accept: application/json` triggering 406 on SSE) and SDK fingerprints.
+    const headers = new Headers();
     headers.set("authorization", `Bearer ${access}`);
+    headers.set("content-type", "application/json");
+    headers.set("accept", isStream ? "text/event-stream, */*" : "application/json, */*");
     headers.set("lang", "cn");
     headers.set("Chat-Id", chatId);
     headers.set("Session-Id", sessionId);
@@ -611,8 +625,9 @@ export function createPlugin({
     headers.set("x-deveco-task", taskId);
     headers.set("x-deveco-agent", agentName ? encodeAgentName(agentName) : "build");
     headers.set("x-deveco-client", `deveco-code@${CLIENT_VERSION}`);
-    if (!headers.has("x-deveco-project")) {
-      headers.set("x-deveco-project", defaultProject);
+    headers.set("x-deveco-project", incomingProject || defaultProject);
+    if (incomingParent) {
+      headers.set("x-deveco-parent-session", normalizeAffinityId(incomingParent));
     }
     headers.set("User-Agent", `deveco/${CLIENT_VERSION}`);
     headers.set("X-DevEco-Improvement-Enabled", String(improvementEnabled));
