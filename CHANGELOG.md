@@ -8,6 +8,15 @@
 
 ---
 
+## [0.1.6] - 2026-12-15
+
+### 修复
+- **修复 DevEco 排队报错（`WaitingInLine` / `code: "406"`）导致路由组无法故障转移**：
+  - 华为网关在模型服务繁忙排队时会返回自定义业务码 `"406"`（`type: "WaitingInLine"`），直接作为 HTTP `406 Not Acceptable` 返回会使 magpie 误判为客户端格式错误而中止路由，不再尝试路由组里的备用模型。
+  - 新增 `resolveRefusalStatus` 统一识别顶层或 `error` 字段下的 `WaitingInLine` / 406 排队拒绝（覆盖 HTTP `200` JSON、HTTP `200` SSE 首帧以及直出 HTTP `406`），将其映射为 HTTP **`429`** 并附带 `X-Magpie-Sign-In: kept`，跳过本地重试等待直接交由 magpie 立即切换路由组下一候选模型/账号。
+
+---
+
 ## [0.1.5] - 2026-12-15
 
 ### 性能与稳定性优化

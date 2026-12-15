@@ -1,6 +1,6 @@
 {
   "name": "magpie-deveco-auth",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "华为 DevEco Code (CodeGenie) 订阅与内置模型接入 magpie：支持华为账号浏览器登录与 JWT 导入、动态模型同步、GLM/DeepSeek 协议兼容修复、视觉自动路由与积分/额度查询。",
   "type": "module",
   "main": "./index.mjs",

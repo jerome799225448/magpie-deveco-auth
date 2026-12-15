@@ -666,6 +666,51 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
     const errBody = await rSse.json();
     assert.equal(errBody.error.code, 429);
     assert.ok(sseRefusalStudio.calls.some((c) => c.url.pathname.endsWith("/exitSessionQueue")));
+
+    // WaitingInLine code "406" (top-level SSE, HTTP 200 JSON, and direct HTTP 406) maps to 429 immediately
+    let waitSseCalls = 0;
+    const waitSseStudio = fakeStudio({
+      "POST /sse/codeGenie/maas/v2/chat/completions": () => {
+        waitSseCalls++;
+        return new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(
+                new TextEncoder().encode(
+                  'data: {"message":"当前模型服务繁忙，您已进入排队队列","type":"WaitingInLine","code":"406"}\n\n',
+                ),
+              );
+              c.close();
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    const rWaitSse = await (await makePlugin(waitSseStudio, { now: () => 0 }).auth.loader(async () => auth)).fetch(
+      `${MAAS}/chat/completions`,
+      {
+        method: "POST",
+        body: JSON.stringify({ model: "DeepSeek-V4.1-Flash-1017", stream: true, messages: [{ role: "user", content: "hi" }] }),
+      },
+    );
+    assert.equal(rWaitSse.status, 429);
+    assert.equal(rWaitSse.headers.get("X-Magpie-Sign-In"), "kept");
+    assert.equal(waitSseCalls, 1);
+
+    const waitDirectStudio = fakeStudio({
+      "POST /sse/codeGenie/maas/v2/no-stream/chat/completions": () =>
+        jsonRes(406, { message: "当前模型服务繁忙，您已进入排队队列", type: "WaitingInLine", code: "406" }),
+    });
+    const rWaitDirect = await (await makePlugin(waitDirectStudio, { now: () => 0 }).auth.loader(async () => auth)).fetch(
+      `${MAAS}/chat/completions`,
+      {
+        method: "POST",
+        body: JSON.stringify({ model: "DeepSeek-V4.1-Flash-1017", messages: [{ role: "user", content: "hi" }] }),
+      },
+    );
+    assert.equal(rWaitDirect.status, 429);
+    assert.equal(rWaitDirect.headers.get("X-Magpie-Sign-In"), "kept");
   });
 
   test("retries once after short backoff on 429/503 and returns 504 on idle timeout", async () => {

@@ -564,16 +564,40 @@ function wrapStreamingResponse(res, onEnd, onTouch) {
   });
 }
 
+function resolveRefusalStatus(parsed, httpStatus = 0) {
+  if (!parsed || typeof parsed !== "object") return { status: 0, waitingInLine: false };
+  const errObj =
+    parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error)
+      ? parsed.error
+      : parsed;
+  const errType = typeof errObj.type === "string" ? errObj.type : "";
+  const errMsg = typeof errObj.message === "string" ? errObj.message : "";
+  const rawCode = Number(errObj.code);
+  const isWaiting =
+    errType === "WaitingInLine" ||
+    ((rawCode === 406 || httpStatus === 406) && /WaitingInLine|排队|队列/i.test(`${errType} ${errMsg}`));
+  if (isWaiting) {
+    return { status: 429, waitingInLine: true };
+  }
+  if (Number.isInteger(rawCode) && rawCode >= 400 && rawCode <= 599) {
+    return { status: rawCode, waitingInLine: false };
+  }
+  if (errType === "OverLimitRequestBody") {
+    return { status: 400, waitingInLine: false };
+  }
+  return { status: 0, waitingInLine: false };
+}
+
 async function unwrapHttp200JsonRefusal(res) {
-  if (!res.ok) return { refused: false, response: res };
+  if (!res.ok) return { refused: false, waitingInLine: false, response: res };
   if (!/application\/json/i.test(res.headers.get("content-type") ?? "")) {
-    return { refused: false, response: res };
+    return { refused: false, waitingInLine: false, response: res };
   }
   let text;
   try {
     text = await res.text();
   } catch {
-    return { refused: false, response: res };
+    return { refused: false, waitingInLine: false, response: res };
   }
   let parsed;
   try {
@@ -581,25 +605,24 @@ async function unwrapHttp200JsonRefusal(res) {
   } catch {
     parsed = undefined;
   }
-  const rawCode = Number(parsed?.error?.code);
-  const status =
-    Number.isInteger(rawCode) && rawCode >= 400 && rawCode <= 599
-      ? rawCode
-      : parsed?.error?.type === "OverLimitRequestBody"
-        ? 400
-        : 0;
+  const { status, waitingInLine } = resolveRefusalStatus(parsed, res.status);
   if (status) {
     return {
       refused: true,
+      waitingInLine,
       response: new Response(text, {
         status,
         statusText: "",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "X-Magpie-Sign-In": "kept",
+        },
       }),
     };
   }
   return {
     refused: false,
+    waitingInLine: false,
     response: new Response(text, {
       status: res.status,
       statusText: res.statusText,
@@ -627,20 +650,18 @@ function parseSseRefusalFrame(frame) {
     if (Array.isArray(parsed?.choices) || typeof parsed?.id === "string") {
       return { kind: "answer" };
     }
-    const rawCode = Number(parsed?.error?.code);
-    const status =
-      Number.isInteger(rawCode) && rawCode >= 400 && rawCode <= 599
-        ? rawCode
-        : parsed?.error?.type === "OverLimitRequestBody"
-          ? 400
-          : 0;
+    const { status, waitingInLine } = resolveRefusalStatus(parsed, 200);
     if (status) {
       return {
         kind: "refusal",
+        waitingInLine,
         response: new Response(JSON.stringify(parsed), {
           status,
           statusText: "",
-          headers: { "content-type": "application/json" },
+          headers: {
+            "content-type": "application/json",
+            "X-Magpie-Sign-In": "kept",
+          },
         }),
       };
     }
@@ -649,13 +670,14 @@ function parseSseRefusalFrame(frame) {
 }
 
 async function unwrapHttp200StreamRefusal(res, onTouch) {
-  if (!res.ok || !res.body) return { refused: false, response: res };
+  if (!res.ok || !res.body) return { refused: false, waitingInLine: false, response: res };
   if (!/text\/event-stream/i.test(res.headers.get("content-type") ?? "")) {
-    return { refused: false, response: res };
+    return { refused: false, waitingInLine: false, response: res };
   }
   const [copy, rest] = res.body.tee();
   const passThrough = () => ({
     refused: false,
+    waitingInLine: false,
     response: new Response(rest, {
       status: res.status,
       statusText: res.statusText,
@@ -694,7 +716,11 @@ async function unwrapHttp200StreamRefusal(res, onTouch) {
         if (inspected?.kind === "refusal") {
           stopProbe();
           rest.cancel().catch(() => {});
-          return { refused: true, response: inspected.response };
+          return {
+            refused: true,
+            waitingInLine: inspected.waitingInLine,
+            response: inspected.response,
+          };
         }
         if (inspected?.kind === "answer") {
           stopProbe();
@@ -713,7 +739,7 @@ async function unwrapHttp200StreamRefusal(res, onTouch) {
 }
 
 async function normalizeErrorResponse(res, upstreamModel, modelInfo) {
-  if (res.status !== 400 && res.status !== 413) return res;
+  if (res.status !== 400 && res.status !== 406 && res.status !== 413) return res;
   const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
   if (!contentType.includes("json")) return res;
 
@@ -722,6 +748,25 @@ async function normalizeErrorResponse(res, upstreamModel, modelInfo) {
     text = await res.clone().text();
   } catch {
     return res;
+  }
+
+  if (res.status === 406) {
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {}
+    const { waitingInLine } = resolveRefusalStatus(parsed, 406);
+    if (!waitingInLine) return res;
+    const headers = new Headers(res.headers);
+    headers.delete("content-length");
+    headers.delete("content-encoding");
+    headers.set("content-type", "application/json");
+    headers.set("X-Magpie-Sign-In", "kept");
+    return new Response(text, {
+      status: 429,
+      statusText: "",
+      headers,
+    });
   }
 
   const overflow = rewriteContextOverflowBody(text);
@@ -1040,29 +1085,45 @@ export function createPlugin({
       if (upstreamModel) {
         const jsonCheck = await unwrapHttp200JsonRefusal(res);
         res = jsonCheck.response;
-        if (jsonCheck.refused) return { refused: true, response: res };
+        if (jsonCheck.refused) {
+          return {
+            refused: true,
+            waitingInLine: jsonCheck.waitingInLine,
+            response: res,
+          };
+        }
 
         const streamCheck = await unwrapHttp200StreamRefusal(res, budget.touch);
         res = streamCheck.response;
-        if (streamCheck.refused) return { refused: true, response: res };
+        if (streamCheck.refused) {
+          return {
+            refused: true,
+            waitingInLine: streamCheck.waitingInLine,
+            response: res,
+          };
+        }
       }
 
-      return { refused: false, response: res };
+      return { refused: false, waitingInLine: false, response: res };
     };
 
     try {
       let attempt = await runAttempt();
+      let finalRes = await normalizeErrorResponse(attempt.response, upstreamModel, modelInfo);
+      const isDirectWaiting = finalRes.status === 429 && attempt.response.status === 406;
+      const isWaiting = attempt.waitingInLine || isDirectWaiting;
+
       if (
-        (attempt.response.status === 429 || attempt.response.status === 503) &&
+        !isWaiting &&
+        (finalRes.status === 429 || finalRes.status === 503) &&
         !init?.signal?.aborted
       ) {
         if (upstreamModel) void exitQueue(access, upstreamModel, sessionId, chatId, taskId);
         await sleepAbortable(retryDelayMs, init?.signal);
         budget.touch();
         attempt = await runAttempt();
+        finalRes = await normalizeErrorResponse(attempt.response, upstreamModel, modelInfo);
       }
-
-      let finalRes = await normalizeErrorResponse(attempt.response, upstreamModel, modelInfo);
 
       if (!upstreamModel) {
         budget.done();
