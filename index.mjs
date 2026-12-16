@@ -564,6 +564,8 @@ function wrapStreamingResponse(res, onEnd, onTouch) {
   });
 }
 
+const BUSY_OVERLOAD_RE = /当前内置模型服务繁忙|服务繁忙|ModelServiceError|QueueCapacityExceeded|QueueFull|QueueExceeded/i;
+
 function resolveRefusalStatus(parsed, httpStatus = 0) {
   if (!parsed || typeof parsed !== "object") return { status: 0, waitingInLine: false };
   const errObj =
@@ -578,6 +580,12 @@ function resolveRefusalStatus(parsed, httpStatus = 0) {
     ((rawCode === 406 || httpStatus === 406) && /WaitingInLine|排队|队列/i.test(`${errType} ${errMsg}`));
   if (isWaiting) {
     return { status: 429, waitingInLine: true };
+  }
+  if (
+    (httpStatus === 403 || rawCode === 403 || BUSY_OVERLOAD_RE.test(errType)) &&
+    BUSY_OVERLOAD_RE.test(`${errType} ${errMsg}`)
+  ) {
+    return { status: 503, waitingInLine: false };
   }
   if (Number.isInteger(rawCode) && rawCode >= 400 && rawCode <= 599) {
     return { status: rawCode, waitingInLine: false };
@@ -739,7 +747,9 @@ async function unwrapHttp200StreamRefusal(res, onTouch) {
 }
 
 async function normalizeErrorResponse(res, upstreamModel, modelInfo) {
-  if (res.status !== 400 && res.status !== 406 && res.status !== 413) return res;
+  if (res.status !== 400 && res.status !== 403 && res.status !== 406 && res.status !== 413) {
+    return res;
+  }
   const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
   if (!contentType.includes("json")) return res;
 
@@ -750,20 +760,21 @@ async function normalizeErrorResponse(res, upstreamModel, modelInfo) {
     return res;
   }
 
-  if (res.status === 406) {
+  if (res.status === 403 || res.status === 406) {
     let parsed;
     try {
       parsed = JSON.parse(text);
     } catch {}
-    const { waitingInLine } = resolveRefusalStatus(parsed, 406);
-    if (!waitingInLine) return res;
+    const { status, waitingInLine } = resolveRefusalStatus(parsed, res.status);
+    if (res.status === 406 && !waitingInLine) return res;
+    if (res.status === 403 && status !== 503 && status !== 429) return res;
     const headers = new Headers(res.headers);
     headers.delete("content-length");
     headers.delete("content-encoding");
     headers.set("content-type", "application/json");
     headers.set("X-Magpie-Sign-In", "kept");
     return new Response(text, {
-      status: 429,
+      status: status || 429,
       statusText: "",
       headers,
     });

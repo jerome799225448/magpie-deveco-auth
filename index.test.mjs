@@ -711,6 +711,24 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
     );
     assert.equal(rWaitDirect.status, 429);
     assert.equal(rWaitDirect.headers.get("X-Magpie-Sign-In"), "kept");
+
+    // HTTP 403 overload ("当前内置模型服务繁忙") maps to 503 and retries once
+    let busyCalls = 0;
+    const busyStudio = fakeStudio({
+      "POST /sse/codeGenie/maas/v2/no-stream/chat/completions": () => {
+        busyCalls++;
+        return jsonRes(403, { message: "当前内置模型服务繁忙，请稍后重试或配置自定义模型。" });
+      },
+    });
+    const rBusy = await (
+      await makePlugin(busyStudio, { now: () => 0, retryDelayMs: 5 }).auth.loader(async () => auth)
+    ).fetch(`${MAAS}/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "GLM-5.3", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(rBusy.status, 503);
+    assert.equal(rBusy.headers.get("X-Magpie-Sign-In"), "kept");
+    assert.equal(busyCalls, 2);
   });
 
   test("retries once after short backoff on 429/503 and returns 504 on idle timeout", async () => {
