@@ -8,6 +8,14 @@
 
 ---
 
+## [0.1.9] - 2026-12-23
+
+### 体验优化
+- **更换官方新版图标**：将 `magpie.icon` 替换为 `@deveco/deveco-code` 新版三层渐变像素 `C` 官方图标（`128×128` PNG Data URI）。
+- **精简插件卡片简介**：优化 `package.json` 中的 `description` 与 `magpie.summary`（同步更新 GitHub 仓库简介与 `README.md` 首行），确保在 magpie 插件市场卡片两行预览内完整展示全部核心功能，不出现关键信息被截断。
+
+---
+
 ## [0.1.8] - 2026-12-23
 
 ### 同步 DevEco Code v0.3.1 (2026-12-21) & 修复风控/403 分类（Issue #5）
