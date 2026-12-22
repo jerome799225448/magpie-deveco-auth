@@ -1,0 +1,44 @@
+{
+  "name": "magpie-deveco-auth",
+  "version": "0.1.10",
+  "description": "华为 DevEco Code：支持OAuth/JWT/读本机登录，动态模型、协议兼容、视觉路由与额度显示",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "normalize.mjs",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jerome799225448/magpie-deveco-auth.git"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "magpie-plugin",
+    "deveco",
+    "huawei",
+    "codegenie"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "华为 DevEco Code",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNDAiIGhlaWdodD0iNDAiIHZpZXdCb3g9Ii01IC0xLjM3NSAyMCAyMCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48cGF0aCBmaWxsPSIjMkYzRDQ2IiBkPSJNMCAxLjI1aDh2MC43NWgtOHpNMCAzLjI1aDl2MC43NWgtOXpNMCA1LjI1aDN2MC43NWgtM3pNNyA1LjI1aDN2MC43NWgtM3pNMCA3aDN2MWgtM3pNNyA3aDN2MWgtM3pNMCA5aDN2MWgtM3pNNyA5aDN2MWgtM3pNMCAxMC43NWgzdjEuMjVoLTN6TTcgMTAuNzVoM3YxLjI1aC0zek0wIDEyLjVoOXYxLjVoLTl6TTAgMTQuNWg4djEuNWgtOHoiLz48L3N2Zz4=",
+    "maxConcurrency": 1,
+    "options": {
+      "toolImprovement": false
+    },
+    "summary": {
+      "zh": "华为 DevEco Code：支持OAuth/JWT/读本机登录，动态模型、协议兼容、视觉路由与额度显示",
+      "en": "Huawei DevEco Code for magpie: OAuth/JWT/local sign-in, dynamic models, protocol normalization, vision routing & quota display."
+    }
+  }
+}
