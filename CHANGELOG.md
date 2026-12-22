@@ -8,6 +8,21 @@
 
 ---
 
+## [0.1.8] - 2026-12-23
+
+### 同步 DevEco Code v0.3.1 (2026-12-21) & 修复风控/403 分类（Issue #5）
+- **同步官方 v0.3.1 客户端标识与请求头**：
+  - 将 `CLIENT_VERSION` 由 `0.3.1-stable` 更新为 `0.3.1`（对齐 `User-Agent: deveco/0.3.1`、`x-deveco-client: deveco-code@0.3.1` 与 `modelConfig` 的 `pluginVersion=CLI.0.3.1`）。
+  - 将 `lang` 请求头统一对齐官方的 `"en"`（含 `chat` 与 `queryUsageQuota`）。
+  - 移除官方 `0.3.1` 中并未发送的多余特征头 `x-deveco-agent`，并去掉 `exitSessionQueue` 中的多余 `User-Agent`，降低非官方请求头特征风险。
+- **支持新版隐私改善开关存储 `improvement-consent.json`**：
+  - `readLocalImprovementEnabled` 优先按当前账号 `userId` 的 SHA-256 前 16 位从 `~/.local/state/deveco/improvement-consent.json` 读取同意状态，再兼容回退旧版 `kv.json`。
+- **细分 `403` 风控与限流处理（Issue #5）**：
+  - 对齐 `0.3.1` 官方重试分类，将 `403 UserRateLimit` 映射为 HTTP `429` 并附带 `X-Magpie-Sign-In: kept`（跳过本地原地重试，直接交由 magpie 路由组切换）。
+  - 针对 `ModerationBannedWords` / `异常使用记录` / `产品封禁` / `temporarily suspended` 封号报错（含 HTTP 403 直出与 HTTP 200 JSON/SSE 包装）：保留 HTTP `403` 与 `X-Magpie-Sign-In: kept`，绝不本地重试加重风控，同时避免 `modelConfig` 遇此类 `403` 误将登录态标记为失效。
+
+---
+
 ## [0.1.7] - 2026-12-16
 
 ### 修复

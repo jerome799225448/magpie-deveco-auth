@@ -1,6 +1,6 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { createCipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -545,9 +545,11 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
 
     const firstChat = studio.calls.find((c) => c.url.pathname.endsWith("/chat/completions"));
     assert.equal(firstChat.headers.get("accept"), "text/event-stream, */*");
+    assert.equal(firstChat.headers.get("lang"), "en");
     assert.equal(firstChat.headers.get("x-stainless-os"), null);
-    assert.equal(firstChat.headers.get("user-agent"), "deveco/0.3.1-stable");
-    assert.equal(firstChat.headers.get("x-deveco-client"), "deveco-code@0.3.1-stable");
+    assert.equal(firstChat.headers.get("x-deveco-agent"), null);
+    assert.equal(firstChat.headers.get("user-agent"), "deveco/0.3.1");
+    assert.equal(firstChat.headers.get("x-deveco-client"), "deveco-code@0.3.1");
 
     // Tool-call continuation for the same user message reuses X-DevEco-Task
     const toolRes = await loaded.fetch(`${MAAS}/chat/completions`, {
@@ -579,14 +581,21 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
     assert.notEqual(secondChat.headers.get("x-deveco-task"), firstChat.headers.get("x-deveco-task"));
   });
 
-  test("reads local kv.json deveco_tool_improvement_enabled setting", async () => {
+  test("reads local improvement-consent.json (0.3.1+) with kv.json fallback", async () => {
     const dir = await mkdtemp(join(tmpdir(), "deveco-kv-"));
     try {
-      assert.equal(readLocalImprovementEnabled({ env: {}, home: dir }), false);
+      assert.equal(readLocalImprovementEnabled({ env: {}, home: dir, userId: "1234567" }), false);
       const stateDir = join(dir, ".local", "state", "deveco");
       await mkdir(stateDir, { recursive: true });
       await writeFile(join(stateDir, "kv.json"), JSON.stringify({ deveco_tool_improvement_enabled: true }));
-      assert.equal(readLocalImprovementEnabled({ env: {}, home: dir }), true);
+      assert.equal(readLocalImprovementEnabled({ env: {}, home: dir, userId: "1234567" }), true);
+
+      const acctHash = createHash("sha256").update("1234567").digest("hex").slice(0, 16);
+      await writeFile(
+        join(stateDir, "improvement-consent.json"),
+        JSON.stringify({ schemaVersion: 1, accounts: { [acctHash]: { granted: false, at: 1 } } }),
+      );
+      assert.equal(readLocalImprovementEnabled({ env: {}, home: dir, userId: "1234567" }), false);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -729,6 +738,57 @@ describe("loader fetch, queue release, 401 retry & timezone", () => {
     assert.equal(rBusy.status, 503);
     assert.equal(rBusy.headers.get("X-Magpie-Sign-In"), "kept");
     assert.equal(busyCalls, 2);
+
+    // HTTP 403 UserRateLimit maps to 429 and skips local retry for immediate failover
+    let rateCalls = 0;
+    const userRateStudio = fakeStudio({
+      "POST /sse/codeGenie/maas/v2/no-stream/chat/completions": () => {
+        rateCalls++;
+        return jsonRes(403, { error: { type: "UserRateLimit", message: "user rate limited" } });
+      },
+    });
+    const rUserRate = await (
+      await makePlugin(userRateStudio, { now: () => 0, retryDelayMs: 5 }).auth.loader(async () => auth)
+    ).fetch(`${MAAS}/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "GLM-5.3", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(rUserRate.status, 429);
+    assert.equal(rUserRate.headers.get("X-Magpie-Sign-In"), "kept");
+    assert.equal(rateCalls, 1);
+
+    // HTTP 403 ModerationBannedWords (or wrapped 200) keeps 403 + X-Magpie-Sign-In: kept and never retries
+    let banCalls = 0;
+    const bannedStudio = fakeStudio({
+      "POST /sse/codeGenie/maas/v2/no-stream/chat/completions": () => {
+        banCalls++;
+        return jsonRes(403, {
+          message: "您的账号存在较多异常使用记录，已被产品封禁，暂时无法使用，将于 2027-01-04 12:22 恢复。",
+          type: "ModerationBannedWords",
+          code: "403",
+        });
+      },
+    });
+    const rBanned = await (
+      await makePlugin(bannedStudio, { now: () => 0, retryDelayMs: 5 }).auth.loader(async () => auth)
+    ).fetch(`${MAAS}/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "DeepSeek-V4.1-Flash-1017", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(rBanned.status, 403);
+    assert.equal(rBanned.headers.get("X-Magpie-Sign-In"), "kept");
+    assert.equal(banCalls, 1);
+
+    // provider.models does not invalidate auth on 403 ModerationBannedWords
+    const bannedModelsStudio = fakeStudio({
+      "GET /codeGenie/modelConfig": () =>
+        jsonRes(403, { type: "ModerationBannedWords", message: "temporarily suspended" }),
+    });
+    const fallbackModels = await makePlugin(bannedModelsStudio, { now: () => 0 }).provider.models(
+      { models: { "GLM-5.3": { id: "GLM-5.3" } } },
+      { auth },
+    );
+    assert.ok(fallbackModels["GLM-5.3"]);
   });
 
   test("retries once after short backoff on 429/503 and returns 504 on idle timeout", async () => {

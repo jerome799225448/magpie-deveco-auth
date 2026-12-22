@@ -11,7 +11,7 @@
  * - 用量面板显示积分余额（credit/query）或小时/周/月额度窗口（queryUsageQuota）
  */
 
-import { createDecipheriv } from "node:crypto";
+import { createDecipheriv, createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -25,7 +25,6 @@ import {
   decodeJwt,
   defaultProjectId,
   describeUpstreamLimitError,
-  encodeAgentName,
   europeanTimezone,
   hex,
   localTimezone,
@@ -41,7 +40,7 @@ import {
 
 const PROVIDER = "deveco";
 const NPM = "@ai-sdk/openai-compatible";
-const CLIENT_VERSION = "0.3.1-stable";
+const CLIENT_VERSION = "0.3.1";
 const APP_ID = "1008";
 const ACCESS_MS = 30 * 60 * 1000;
 const REFRESH_LEAD_MS = 5 * 60 * 1000;
@@ -338,15 +337,33 @@ async function readLocalDevEcoJwt({ env = process.env, home = homedir() } = {}) 
   return null;
 }
 
-function readLocalImprovementEnabled({ env = process.env, home = homedir() } = {}) {
-  const candidates = [
-    ...(env.XDG_STATE_HOME ? [join(env.XDG_STATE_HOME, "deveco", "kv.json")] : []),
-    join(home, ".local", "state", "deveco", "kv.json"),
-    ...(env.LOCALAPPDATA ? [join(env.LOCALAPPDATA, "deveco", "kv.json")] : []),
+function readLocalImprovementEnabled({ env = process.env, home = homedir(), userId = "" } = {}) {
+  const stateDirs = [
+    ...(env.XDG_STATE_HOME ? [join(env.XDG_STATE_HOME, "deveco")] : []),
+    join(home, ".local", "state", "deveco"),
+    ...(env.LOCALAPPDATA ? [join(env.LOCALAPPDATA, "deveco")] : []),
   ];
-  for (const filePath of new Set(candidates)) {
+
+  // 0.3.1+ 按账号 userId 哈希优先读取 improvement-consent.json
+  const uid = String(userId ?? "").trim();
+  if (uid) {
+    const acctHash = createHash("sha256").update(uid).digest("hex").slice(0, 16);
+    for (const dir of new Set(stateDirs)) {
+      try {
+        const consent = JSON.parse(readFileSync(join(dir, "improvement-consent.json"), "utf8"));
+        const entry = consent?.accounts?.[acctHash];
+        if (typeof entry?.granted === "boolean") {
+          return entry.granted;
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  for (const dir of new Set(stateDirs)) {
     try {
-      const data = JSON.parse(readFileSync(filePath, "utf8"));
+      const data = JSON.parse(readFileSync(join(dir, "kv.json"), "utf8"));
       if (typeof data?.deveco_tool_improvement_enabled === "boolean") {
         return data.deveco_tool_improvement_enabled;
       }
@@ -565,47 +582,61 @@ function wrapStreamingResponse(res, onEnd, onTouch) {
 }
 
 const BUSY_OVERLOAD_RE = /当前内置模型服务繁忙|服务繁忙|ModelServiceError|QueueCapacityExceeded|QueueFull|QueueExceeded/i;
+const USER_RATE_LIMIT_RE = /UserRateLimit/i;
+const ACCOUNT_BANNED_RE = /ModerationBannedWords|异常使用记录|产品封禁|temporarily suspended/i;
 
 function resolveRefusalStatus(parsed, httpStatus = 0) {
-  if (!parsed || typeof parsed !== "object") return { status: 0, waitingInLine: false };
+  if (!parsed || typeof parsed !== "object") {
+    return { status: 0, waitingInLine: false, skipRetry: false };
+  }
   const errObj =
     parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error)
       ? parsed.error
       : parsed;
   const errType = typeof errObj.type === "string" ? errObj.type : "";
   const errMsg = typeof errObj.message === "string" ? errObj.message : "";
+  const combined = `${errType} ${errMsg}`;
   const rawCode = Number(errObj.code);
   const isWaiting =
     errType === "WaitingInLine" ||
-    ((rawCode === 406 || httpStatus === 406) && /WaitingInLine|排队|队列/i.test(`${errType} ${errMsg}`));
+    ((rawCode === 406 || httpStatus === 406) && /WaitingInLine|排队|队列/i.test(combined));
   if (isWaiting) {
-    return { status: 429, waitingInLine: true };
+    return { status: 429, waitingInLine: true, skipRetry: true };
+  }
+  if (ACCOUNT_BANNED_RE.test(combined)) {
+    return { status: 403, waitingInLine: false, skipRetry: true };
+  }
+  if (
+    (httpStatus === 403 || rawCode === 403 || USER_RATE_LIMIT_RE.test(errType)) &&
+    USER_RATE_LIMIT_RE.test(combined)
+  ) {
+    return { status: 429, waitingInLine: false, skipRetry: true };
   }
   if (
     (httpStatus === 403 || rawCode === 403 || BUSY_OVERLOAD_RE.test(errType)) &&
-    BUSY_OVERLOAD_RE.test(`${errType} ${errMsg}`)
+    BUSY_OVERLOAD_RE.test(combined)
   ) {
-    return { status: 503, waitingInLine: false };
+    return { status: 503, waitingInLine: false, skipRetry: false };
   }
   if (Number.isInteger(rawCode) && rawCode >= 400 && rawCode <= 599) {
-    return { status: rawCode, waitingInLine: false };
+    return { status: rawCode, waitingInLine: false, skipRetry: rawCode === 403 };
   }
   if (errType === "OverLimitRequestBody") {
-    return { status: 400, waitingInLine: false };
+    return { status: 400, waitingInLine: false, skipRetry: true };
   }
-  return { status: 0, waitingInLine: false };
+  return { status: 0, waitingInLine: false, skipRetry: false };
 }
 
 async function unwrapHttp200JsonRefusal(res) {
-  if (!res.ok) return { refused: false, waitingInLine: false, response: res };
+  if (!res.ok) return { refused: false, waitingInLine: false, skipRetry: false, response: res };
   if (!/application\/json/i.test(res.headers.get("content-type") ?? "")) {
-    return { refused: false, waitingInLine: false, response: res };
+    return { refused: false, waitingInLine: false, skipRetry: false, response: res };
   }
   let text;
   try {
     text = await res.text();
   } catch {
-    return { refused: false, waitingInLine: false, response: res };
+    return { refused: false, waitingInLine: false, skipRetry: false, response: res };
   }
   let parsed;
   try {
@@ -613,11 +644,12 @@ async function unwrapHttp200JsonRefusal(res) {
   } catch {
     parsed = undefined;
   }
-  const { status, waitingInLine } = resolveRefusalStatus(parsed, res.status);
+  const { status, waitingInLine, skipRetry } = resolveRefusalStatus(parsed, res.status);
   if (status) {
     return {
       refused: true,
       waitingInLine,
+      skipRetry,
       response: new Response(text, {
         status,
         statusText: "",
@@ -631,6 +663,7 @@ async function unwrapHttp200JsonRefusal(res) {
   return {
     refused: false,
     waitingInLine: false,
+    skipRetry: false,
     response: new Response(text, {
       status: res.status,
       statusText: res.statusText,
@@ -658,11 +691,12 @@ function parseSseRefusalFrame(frame) {
     if (Array.isArray(parsed?.choices) || typeof parsed?.id === "string") {
       return { kind: "answer" };
     }
-    const { status, waitingInLine } = resolveRefusalStatus(parsed, 200);
+    const { status, waitingInLine, skipRetry } = resolveRefusalStatus(parsed, 200);
     if (status) {
       return {
         kind: "refusal",
         waitingInLine,
+        skipRetry,
         response: new Response(JSON.stringify(parsed), {
           status,
           statusText: "",
@@ -678,14 +712,17 @@ function parseSseRefusalFrame(frame) {
 }
 
 async function unwrapHttp200StreamRefusal(res, onTouch) {
-  if (!res.ok || !res.body) return { refused: false, waitingInLine: false, response: res };
+  if (!res.ok || !res.body) {
+    return { refused: false, waitingInLine: false, skipRetry: false, response: res };
+  }
   if (!/text\/event-stream/i.test(res.headers.get("content-type") ?? "")) {
-    return { refused: false, waitingInLine: false, response: res };
+    return { refused: false, waitingInLine: false, skipRetry: false, response: res };
   }
   const [copy, rest] = res.body.tee();
   const passThrough = () => ({
     refused: false,
     waitingInLine: false,
+    skipRetry: false,
     response: new Response(rest, {
       status: res.status,
       statusText: res.statusText,
@@ -727,6 +764,7 @@ async function unwrapHttp200StreamRefusal(res, onTouch) {
           return {
             refused: true,
             waitingInLine: inspected.waitingInLine,
+            skipRetry: inspected.skipRetry,
             response: inspected.response,
           };
         }
@@ -748,16 +786,16 @@ async function unwrapHttp200StreamRefusal(res, onTouch) {
 
 async function normalizeErrorResponse(res, upstreamModel, modelInfo) {
   if (res.status !== 400 && res.status !== 403 && res.status !== 406 && res.status !== 413) {
-    return res;
+    return { response: res, skipRetry: false };
   }
   const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
-  if (!contentType.includes("json")) return res;
+  if (!contentType.includes("json")) return { response: res, skipRetry: false };
 
   let text;
   try {
     text = await res.clone().text();
   } catch {
-    return res;
+    return { response: res, skipRetry: false };
   }
 
   if (res.status === 403 || res.status === 406) {
@@ -765,24 +803,27 @@ async function normalizeErrorResponse(res, upstreamModel, modelInfo) {
     try {
       parsed = JSON.parse(text);
     } catch {}
-    const { status, waitingInLine } = resolveRefusalStatus(parsed, res.status);
-    if (res.status === 406 && !waitingInLine) return res;
-    if (res.status === 403 && status !== 503 && status !== 429) return res;
+    const { status, waitingInLine, skipRetry } = resolveRefusalStatus(parsed, res.status);
+    if (res.status === 406 && !waitingInLine) return { response: res, skipRetry: false };
+    if (res.status === 403 && !status) return { response: res, skipRetry: false };
     const headers = new Headers(res.headers);
     headers.delete("content-length");
     headers.delete("content-encoding");
     headers.set("content-type", "application/json");
     headers.set("X-Magpie-Sign-In", "kept");
-    return new Response(text, {
-      status: status || 429,
-      statusText: "",
-      headers,
-    });
+    return {
+      response: new Response(text, {
+        status: status || res.status,
+        statusText: "",
+        headers,
+      }),
+      skipRetry,
+    };
   }
 
   const overflow = rewriteContextOverflowBody(text);
   const hint = describeUpstreamLimitError(res.status, text, upstreamModel, modelInfo);
-  if (!overflow && !hint) return res;
+  if (!overflow && !hint) return { response: res, skipRetry: false };
 
   const body = overflow
     ? hint
@@ -794,11 +835,14 @@ async function normalizeErrorResponse(res, upstreamModel, modelInfo) {
   headers.delete("content-length");
   headers.delete("content-encoding");
   headers.set("content-type", "application/json");
-  return new Response(body, {
-    status: res.status,
-    statusText: res.statusText,
-    headers,
-  });
+  return {
+    response: new Response(body, {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    }),
+    skipRetry: false,
+  };
 }
 
 // --- Plugin factory ----------------------------------------------------------
@@ -826,10 +870,16 @@ export function createPlugin({
   const catalogs = new Map();
 
   const defaultProject = defaultProjectId(projectSeed);
-  const improvementEnabled =
-    typeof options?.toolImprovement === "boolean"
-      ? options.toolImprovement
-      : readLocalImprovementEnabled();
+  const improvementFor = (auth) => {
+    if (typeof options?.toolImprovement === "boolean") {
+      return options.toolImprovement;
+    }
+    const uid =
+      auth?.uid ||
+      auth?.metadata?.userId ||
+      (auth?.refresh ? decodeJwt(auth.refresh).userId : "");
+    return readLocalImprovementEnabled({ userId: uid ? String(uid) : "" });
+  };
 
   const accountKey = (auth) => auth?.refresh || auth?.accountId || "default";
 
@@ -893,7 +943,6 @@ export function createPlugin({
           "x-deveco-session": sessionId,
           "x-deveco-task": taskId,
           "Chat-Id": chatId,
-          "User-Agent": `deveco/${CLIENT_VERSION}`,
           authorization: `Bearer ${access}`,
         },
         signal: AbortSignal.timeout(5000),
@@ -1027,29 +1076,27 @@ export function createPlugin({
     const taskId =
       (incomingTask && normalizeAffinityId(incomingTask)) ||
       taskOf(sessionId, parsedBody?.messages);
-    const agentName = incomingHeaders.get("x-deveco-agent");
     const incomingProject = incomingHeaders.get("x-deveco-project");
     const incomingParent = incomingHeaders.get("x-deveco-parent-session");
 
-    // Build clean allowlisted DevEco headers: avoids forwarding client Accept
-    // (e.g. `Accept: application/json` triggering 406 on SSE) and SDK fingerprints.
+    // Build clean allowlisted DevEco headers matching DevEco Code 0.3.1: avoids forwarding
+    // client Accept (e.g. `Accept: application/json` triggering 406 on SSE) and SDK fingerprints.
     const headers = new Headers();
     headers.set("authorization", `Bearer ${access}`);
     headers.set("content-type", "application/json");
     headers.set("accept", isStream ? "text/event-stream, */*" : "application/json, */*");
-    headers.set("lang", "cn");
+    headers.set("lang", "en");
     headers.set("Chat-Id", chatId);
     headers.set("Session-Id", sessionId);
     headers.set("x-deveco-session", sessionId);
     headers.set("x-deveco-task", taskId);
-    headers.set("x-deveco-agent", agentName ? encodeAgentName(agentName) : "build");
     headers.set("x-deveco-client", `deveco-code@${CLIENT_VERSION}`);
     headers.set("x-deveco-project", incomingProject || defaultProject);
     if (incomingParent) {
       headers.set("x-deveco-parent-session", normalizeAffinityId(incomingParent));
     }
     headers.set("User-Agent", `deveco/${CLIENT_VERSION}`);
-    headers.set("X-DevEco-Improvement-Enabled", String(improvementEnabled));
+    headers.set("X-DevEco-Improvement-Enabled", String(improvementFor(auth)));
 
     const acctCatalog = catalogs.get(accountKey(auth));
     const modelInfo =
@@ -1100,6 +1147,7 @@ export function createPlugin({
           return {
             refused: true,
             waitingInLine: jsonCheck.waitingInLine,
+            skipRetry: jsonCheck.skipRetry,
             response: res,
           };
         }
@@ -1110,22 +1158,25 @@ export function createPlugin({
           return {
             refused: true,
             waitingInLine: streamCheck.waitingInLine,
+            skipRetry: streamCheck.skipRetry,
             response: res,
           };
         }
       }
 
-      return { refused: false, waitingInLine: false, response: res };
+      return { refused: false, waitingInLine: false, skipRetry: false, response: res };
     };
 
     try {
       let attempt = await runAttempt();
-      let finalRes = await normalizeErrorResponse(attempt.response, upstreamModel, modelInfo);
+      let normalizedErr = await normalizeErrorResponse(attempt.response, upstreamModel, modelInfo);
+      let finalRes = normalizedErr.response;
       const isDirectWaiting = finalRes.status === 429 && attempt.response.status === 406;
-      const isWaiting = attempt.waitingInLine || isDirectWaiting;
+      const skipRetry =
+        attempt.waitingInLine || attempt.skipRetry || normalizedErr.skipRetry || isDirectWaiting;
 
       if (
-        !isWaiting &&
+        !skipRetry &&
         (finalRes.status === 429 || finalRes.status === 503) &&
         !init?.signal?.aborted
       ) {
@@ -1133,7 +1184,8 @@ export function createPlugin({
         await sleepAbortable(retryDelayMs, init?.signal);
         budget.touch();
         attempt = await runAttempt();
-        finalRes = await normalizeErrorResponse(attempt.response, upstreamModel, modelInfo);
+        normalizedErr = await normalizeErrorResponse(attempt.response, upstreamModel, modelInfo);
+        finalRes = normalizedErr.response;
       }
 
       if (!upstreamModel) {
@@ -1178,7 +1230,7 @@ export function createPlugin({
     const post = (path, extra = {}) =>
       fetchImpl(`${ENDPOINTS.studio}${path}`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${access}`, lang: "cn", ...extra },
+        headers: { Authorization: `Bearer ${access}`, lang: "en", ...extra },
         signal: AbortSignal.timeout(15_000),
       });
 
@@ -1306,7 +1358,18 @@ export function createPlugin({
           return provider.models;
         }
 
-        if (res.status === 401 || res.status === 403) {
+        if (res.status === 401) {
+          throw expiredError(`华为账号登录已失效（HTTP ${res.status}），请重新登录`);
+        }
+        if (res.status === 403) {
+          const text = await res.text().catch(() => "");
+          if (
+            ACCOUNT_BANNED_RE.test(text) ||
+            USER_RATE_LIMIT_RE.test(text) ||
+            BUSY_OVERLOAD_RE.test(text)
+          ) {
+            return provider.models;
+          }
           throw expiredError(`华为账号登录已失效（HTTP ${res.status}），请重新登录`);
         }
         if (!res.ok) {
